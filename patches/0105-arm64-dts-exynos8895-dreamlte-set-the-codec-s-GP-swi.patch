@@ -1,0 +1,34 @@
+From 9089038a5ecac9b9aef454b79f3e5483ffcff2ad Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 13 Dec 2026 21:15:01 +0000
+Subject: [PATCH 105/106] arm64: dts: exynos8895-dreamlte: set the codec's GP
+ switch
+
+Samsung's dreamlte DT sets cirrus,gpsw = <3>; with SW1 open the S8's
+headphones are powered but silent. Needs "mfd: madera: apply the general
+purpose switch mode from cirrus,gpsw".
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index c47e4b4df..9dd6566f3 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -21,6 +21,14 @@ &battery {
+ 	constant-charge-current-max-microamp = <2150000>;
+ };
+ 
++&codec {
++	/*
++	 * Samsung's dreamlte DT: cirrus,gpsw = <3> (SW1 closed while the jack
++	 * clamp is released). Left open, the headphones are powered but silent.
++	 */
++	cirrus,gpsw = <3>;
++};
++
+ &decon {
+ 	width-mm = <64>;
+ 	height-mm = <133>;

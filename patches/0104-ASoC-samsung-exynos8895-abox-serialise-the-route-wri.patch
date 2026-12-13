@@ -1,0 +1,128 @@
+From d3020d7589fb9130fefadf3a3239ab60913d7b86 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sat, 14 Nov 2026 17:04:27 +0000
+Subject: [PATCH 104/106] ASoC: samsung: exynos8895-abox: serialise the route
+ write with power cycles
+
+exynos8895_abox_set_output() (the machine driver's Output control) checked
+abox->booted and wrote ROUTE_CTRL0 without a lock, while a PCM close
+powers the A-Box domain off for a firmware restart: an Output write in
+that window accesses a powered-off block, which stalls the bus. Take a
+mutex around booted and the register accesses in set_output, the firmware
+restart, system suspend and both resume paths.
+---
+ sound/soc/samsung/exynos8895-abox.c | 35 +++++++++++++++++++++++------
+ 1 file changed, 28 insertions(+), 7 deletions(-)
+
+diff --git a/sound/soc/samsung/exynos8895-abox.c b/sound/soc/samsung/exynos8895-abox.c
+index 0e29ce30d..0cfa8cba2 100644
+--- a/sound/soc/samsung/exynos8895-abox.c
++++ b/sound/soc/samsung/exynos8895-abox.c
+@@ -236,6 +236,7 @@ struct abox {
+ 	int irq;
+ 	struct device *pd_devs[2];	/* SysMMU, pin controller: same domain */
+ 	u32 pd_save[64];
++	struct mutex hw_lock;		/* booted + register access vs. power cycles */
+ 	bool suspended;			/* system sleep: firmware stopped */
+ 	struct work_struct resume_work;	/* power cycle after an aborted suspend */
+ 
+@@ -646,9 +647,17 @@ void exynos8895_abox_set_output(struct snd_soc_dai *dai,
+ {
+ 	struct abox *abox = snd_soc_dai_get_drvdata(dai);
+ 
++	/*
++	 * The Output control can change at any time, also while a PCM close
++	 * powers the domain off for a firmware restart: never touch the route
++	 * register then (a powered-off block stalls the bus). The restart sets
++	 * the route from abox->output when the firmware is up again.
++	 */
++	mutex_lock(&abox->hw_lock);
+ 	abox->output = output;
+ 	if (abox->booted)
+ 		abox_route(abox);
++	mutex_unlock(&abox->hw_lock);
+ }
+ EXPORT_SYMBOL_GPL(exynos8895_abox_set_output);
+ 
+@@ -1021,16 +1030,19 @@ static void abox_restart(struct abox *abox)
+ 	if (!restart_firmware)
+ 		return;
+ 
++	mutex_lock(&abox->hw_lock);
+ 	abox_power_down(abox);
+ 
+ 	if (abox_cycle_domain(abox))
+-		return;
++		goto out;
+ 	dev_dbg(abox->dev, "power cycled after %lld us\n",
+ 		ktime_us_delta(ktime_get(), start));
+ 
+ 	if (!abox_power_up(abox))
+ 		dev_dbg(abox->dev, "firmware restarted in %lld us\n",
+ 			ktime_us_delta(ktime_get(), start));
++out:
++	mutex_unlock(&abox->hw_lock);
+ }
+ 
+ /*
+@@ -1046,10 +1058,12 @@ static int abox_suspend(struct device *dev)
+ 		dev_info(dev, "a PCM is open, not suspending\n");
+ 		return -EBUSY;
+ 	}
+-	if (!abox->booted)
+-		return 0;
+-	abox_power_down(abox);
+-	abox->suspended = true;
++	mutex_lock(&abox->hw_lock);
++	if (abox->booted) {
++		abox_power_down(abox);
++		abox->suspended = true;
++	}
++	mutex_unlock(&abox->hw_lock);
+ 	return 0;
+ }
+ 
+@@ -1057,17 +1071,21 @@ static void abox_resume_work(struct work_struct *work)
+ {
+ 	struct abox *abox = container_of(work, struct abox, resume_work);
+ 
++	mutex_lock(&abox->hw_lock);
+ 	if (!abox_cycle_domain(abox))
+ 		abox_power_up(abox);
++	mutex_unlock(&abox->hw_lock);
+ }
+ 
+ static int abox_resume(struct device *dev)
+ {
+ 	struct abox *abox = dev_get_drvdata(dev);
++	int ret = 0;
+ 
+ 	if (!abox->suspended)
+ 		return 0;
+ 	abox->suspended = false;
++	mutex_lock(&abox->hw_lock);
+ 	/*
+ 	 * If the suspend ended before genpd's noirq phase (aborted, or a
+ 	 * pm_test) the domain did not go off, and booting the firmware without
+@@ -1078,9 +1096,11 @@ static int abox_resume(struct device *dev)
+ 	if (readl(abox->sfr + ABOX_SPUS_CTRL0)) {
+ 		dev_info(dev, "domain stayed on, power cycling it after resume\n");
+ 		queue_work(system_freezable_wq, &abox->resume_work);
+-		return 0;
++	} else {
++		ret = abox_power_up(abox);
+ 	}
+-	return abox_power_up(abox);
++	mutex_unlock(&abox->hw_lock);
++	return ret;
+ }
+ 
+ static DEFINE_SIMPLE_DEV_PM_OPS(abox_pm_ops, abox_suspend, abox_resume);
+@@ -1307,6 +1327,7 @@ static int abox_probe(struct platform_device *pdev)
+ 	abox->dev = dev;
+ 	init_completion(&abox->boot_done);
+ 	spin_lock_init(&abox->ipc_lock);
++	mutex_init(&abox->hw_lock);
+ 	INIT_WORK(&abox->resume_work, abox_resume_work);
+ 
+ 	abox->sfr = devm_platform_ioremap_resource_byname(pdev, "sfr");

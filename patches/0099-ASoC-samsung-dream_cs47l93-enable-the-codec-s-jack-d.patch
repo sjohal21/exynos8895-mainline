@@ -1,0 +1,40 @@
+From a6b24fbcc442ee3d0144e9a61e7fd4a20850dda4 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 13 Dec 2026 19:35:58 +0000
+Subject: [PATCH 099/106] ASoC: samsung: dream_cs47l93: enable the codec's jack
+ detect comparators
+
+As the vendor kernel (Jack_detect_analogue = 3): JD1 and JD2 on, so the
+jack state can be read (S8: the jack switch is on JD2, cirrus,jd-use-jd2).
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ sound/soc/samsung/dream_cs47l93.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/sound/soc/samsung/dream_cs47l93.c b/sound/soc/samsung/dream_cs47l93.c
+index e2559f1a9..e589c8235 100644
+--- a/sound/soc/samsung/dream_cs47l93.c
++++ b/sound/soc/samsung/dream_cs47l93.c
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include <linux/mfd/madera/core.h>
++#include <linux/mfd/madera/registers.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -39,6 +40,13 @@ static int dream_init(struct snd_soc_pcm_runtime *rtd)
+ 	if (ret)
+ 		return ret;
+ 
++	/* jack detect comparators on, as the vendor kernel (0x2D3 = 3) */
++	ret = snd_soc_component_update_bits(codec, MADERA_JACK_DETECT_ANALOGUE,
++					    MADERA_JD1_ENA | MADERA_JD2_ENA,
++					    MADERA_JD1_ENA | MADERA_JD2_ENA);
++	if (ret < 0)
++		return ret;
++
+ 	return snd_soc_dai_set_sysclk(snd_soc_rtd_to_codec(rtd, 0),
+ 				      MADERA_CLK_SYSCLK_1, 0, 0);
+ }

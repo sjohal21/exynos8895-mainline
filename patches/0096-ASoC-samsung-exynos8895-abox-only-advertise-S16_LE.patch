@@ -1,0 +1,33 @@
+From ec271f88c6444f0bbbcceec044810e04827ad3d4 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 12 Nov 2026 14:12:21 +0000
+Subject: [PATCH 096/106] ASoC: samsung: exynos8895-abox: only advertise S16_LE
+
+With S32_LE the SPUS mixer and both UAIFs run 32-bit frames; on the Galaxy
+S8 the loudspeaker then emits loud noise even for a silent stream (seen
+with PipeWire, which picks S32_LE). Every working playback so far used
+S16_LE. Restrict the PCM to S16_LE until 32-bit is understood.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ sound/soc/samsung/exynos8895-abox.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/samsung/exynos8895-abox.c b/sound/soc/samsung/exynos8895-abox.c
+index 31d59195b..134c25c69 100644
+--- a/sound/soc/samsung/exynos8895-abox.c
++++ b/sound/soc/samsung/exynos8895-abox.c
+@@ -211,7 +211,12 @@ struct abox_ipc_msg {
+ };
+ 
+ #define ABOX_RATES		SNDRV_PCM_RATE_48000
+-#define ABOX_FORMATS		(SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE)
++/*
++ * S16_LE only. With S32_LE (what PipeWire picks) the whole chain - SPUS mixer,
++ * UAIF0 and UAIF4 - switches to 32-bit frames, and on the Galaxy S8 the
++ * loudspeaker then emits loud noise even for a muted stream.
++ */
++#define ABOX_FORMATS		(SNDRV_PCM_FMTBIT_S16_LE)
+ 
+ struct abox {
+ 	struct device *dev;

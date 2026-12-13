@@ -1,0 +1,47 @@
+From 77742de36942f461181168f90af54c651398f703 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 11 Nov 2026 21:28:47 +0000
+Subject: [PATCH 095/106] mfd: madera: apply the general purpose switch mode
+ from cirrus,gpsw
+
+madera_pdata::gpsw was documented but never applied, so SW1 stayed open.
+On the Samsung Galaxy S8 (vendor DT cirrus,gpsw = <0x03>) that leaves the
+headphone output powered but silent. Read cirrus,gpsw (as wlf,gpsw on
+Arizona) and write SW1_MODE during init.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/mfd/madera-core.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/drivers/mfd/madera-core.c b/drivers/mfd/madera-core.c
+index 8d328dab6..0889cb388 100644
+--- a/drivers/mfd/madera-core.c
++++ b/drivers/mfd/madera-core.c
+@@ -737,6 +737,26 @@ int madera_dev_init(struct madera *madera)
+ 		goto err_clock;
+ 	}
+ 
++	/*
++	 * General purpose switch (SW1): its use depends on the board, e.g. part
++	 * of the headphone path on the Samsung Galaxy S8. pdata->gpsw existed
++	 * but was never applied; take it from "cirrus,gpsw" (same meaning as
++	 * wlf,gpsw on Arizona) unless platform data set it.
++	 */
++	if (!dev_get_platdata(madera->dev))
++		device_property_read_u32_array(madera->dev, "cirrus,gpsw",
++					       madera->pdata.gpsw, 1);
++	if (madera->pdata.gpsw[0]) {
++		ret = regmap_update_bits(madera->regmap, MADERA_GP_SWITCH_1,
++					 MADERA_SW1_MODE_MASK,
++					 madera->pdata.gpsw[0] << MADERA_SW1_MODE_SHIFT);
++		if (ret) {
++			dev_err(madera->dev, "Failed to set GP switch: %d\n", ret);
++			goto err_clock;
++		}
++		dev_info(madera->dev, "GP switch SW1 mode %u\n", madera->pdata.gpsw[0]);
++	}
++
+ 	pm_runtime_set_active(madera->dev);
+ 	pm_runtime_enable(madera->dev);
+ 	pm_runtime_set_autosuspend_delay(madera->dev, 100);

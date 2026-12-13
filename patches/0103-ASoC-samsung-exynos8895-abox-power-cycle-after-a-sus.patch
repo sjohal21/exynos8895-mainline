@@ -1,0 +1,166 @@
+From 81e7f578d00500eec62b4e86ef3f769610b99096 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 12 Nov 2026 19:11:36 +0000
+Subject: [PATCH 103/106] ASoC: samsung: exynos8895-abox: power cycle after a
+ suspend that kept the domain on
+
+If the system suspend ends before genpd's noirq phase (another device
+failed to suspend, or a pm_test level), pd_abox never goes off, and booting
+the firmware again without a power cycle hangs in its init (firmware restart
+failed: -110). genpd refuses to power the domain off while the system resume
+is still in progress, so when SPUS_CTRL0 shows the domain kept its state,
+cycle it (abox_cycle_domain(), factored out of the stream restart) and boot
+the firmware from a freezable work item, which runs once tasks are thawed.
+---
+ sound/soc/samsung/exynos8895-abox.c | 91 ++++++++++++++++++++---------
+ 1 file changed, 62 insertions(+), 29 deletions(-)
+
+diff --git a/sound/soc/samsung/exynos8895-abox.c b/sound/soc/samsung/exynos8895-abox.c
+index 6778bc187..0e29ce30d 100644
+--- a/sound/soc/samsung/exynos8895-abox.c
++++ b/sound/soc/samsung/exynos8895-abox.c
+@@ -26,6 +26,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
++#include <linux/workqueue.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+ 
+@@ -236,6 +237,7 @@ struct abox {
+ 	struct device *pd_devs[2];	/* SysMMU, pin controller: same domain */
+ 	u32 pd_save[64];
+ 	bool suspended;			/* system sleep: firmware stopped */
++	struct work_struct resume_work;	/* power cycle after an aborted suspend */
+ 
+ 	void *dram;
+ 	dma_addr_t dram_phys;	/* DMA addresses */
+@@ -957,35 +959,17 @@ static int abox_power_up(struct abox *abox)
+ 	return 0;
+ }
+ 
+-static bool restart_firmware = true;
+-module_param(restart_firmware, bool, 0644);
+-MODULE_PARM_DESC(restart_firmware, "boot the firmware again after each stream");
+-
+ /*
+- * The firmware plays one stream per boot: after a PCM is closed it never
+- * enables RDMA0 for the next one at the stream rate. The vendor kernel powers
+- * the A-Box down when idle and downloads and boots the firmware again on every
+- * runtime resume. Do the same: power the domain off and on (a restart of the
+- * Cortex-A7 alone hangs in the firmware's init), set up CMU_ABOX again and
+- * boot the firmware. The SysMMU and the pin controller follow the domain
+- * through their runtime PM links.
++ * Power the A-Box domain off and on, after abox_power_down(). ASoC holds a
++ * runtime PM reference for an open PCM: drop it too for the cycle. The SysMMU
++ * and the pin controller are suspended after us through their device links,
++ * asynchronously: suspend them here and check the domain really went off
++ * (SPUS_CTRL0 is 0 after a reset).
+  */
+-static void abox_restart(struct abox *abox)
++static int abox_cycle_domain(struct abox *abox)
+ {
+-	ktime_t start = ktime_get();
+-	int ret, refs, i, try;
+-
+-	if (!restart_firmware)
+-		return;
+-
+-	abox_power_down(abox);
++	int ret = 0, refs, i, try;
+ 
+-	/*
+-	 * ASoC holds a runtime PM reference for the open PCM: drop it too for
+-	 * the cycle. The SysMMU and the pin controller are suspended after us
+-	 * through their device links, asynchronously: suspend them here and
+-	 * check the domain really went off (SPUS_CTRL0 is 0 after a reset).
+-	 */
+ 	refs = atomic_read(&abox->dev->power.usage_count);
+ 	for (i = 1; i < refs; i++)
+ 		pm_runtime_put_noidle(abox->dev);
+@@ -1010,11 +994,39 @@ static void abox_restart(struct abox *abox)
+ 		pm_runtime_get_noresume(abox->dev);
+ 	if (ret) {
+ 		dev_err(abox->dev, "power on failed: %d\n", ret);
+-		return;
++		return ret;
+ 	}
+-	dev_dbg(abox->dev, "power cycled (%d refs, %d tries) after %lld us: spus ctrl0 %08x\n",
+-		refs, try + 1, ktime_us_delta(ktime_get(), start),
+-		readl(abox->sfr + ABOX_SPUS_CTRL0));
++	dev_dbg(abox->dev, "power cycled (%d refs, %d tries): spus ctrl0 %08x\n",
++		refs, try + 1, readl(abox->sfr + ABOX_SPUS_CTRL0));
++	return 0;
++}
++
++static bool restart_firmware = true;
++module_param(restart_firmware, bool, 0644);
++MODULE_PARM_DESC(restart_firmware, "boot the firmware again after each stream");
++
++/*
++ * The firmware plays one stream per boot: after a PCM is closed it never
++ * enables RDMA0 for the next one at the stream rate. The vendor kernel powers
++ * the A-Box down when idle and downloads and boots the firmware again on every
++ * runtime resume. Do the same: power the domain off and on (a restart of the
++ * Cortex-A7 alone hangs in the firmware's init), set up CMU_ABOX again and
++ * boot the firmware. The SysMMU and the pin controller follow the domain
++ * through their runtime PM links.
++ */
++static void abox_restart(struct abox *abox)
++{
++	ktime_t start = ktime_get();
++
++	if (!restart_firmware)
++		return;
++
++	abox_power_down(abox);
++
++	if (abox_cycle_domain(abox))
++		return;
++	dev_dbg(abox->dev, "power cycled after %lld us\n",
++		ktime_us_delta(ktime_get(), start));
+ 
+ 	if (!abox_power_up(abox))
+ 		dev_dbg(abox->dev, "firmware restarted in %lld us\n",
+@@ -1041,6 +1053,14 @@ static int abox_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
++static void abox_resume_work(struct work_struct *work)
++{
++	struct abox *abox = container_of(work, struct abox, resume_work);
++
++	if (!abox_cycle_domain(abox))
++		abox_power_up(abox);
++}
++
+ static int abox_resume(struct device *dev)
+ {
+ 	struct abox *abox = dev_get_drvdata(dev);
+@@ -1048,6 +1068,18 @@ static int abox_resume(struct device *dev)
+ 	if (!abox->suspended)
+ 		return 0;
+ 	abox->suspended = false;
++	/*
++	 * If the suspend ended before genpd's noirq phase (aborted, or a
++	 * pm_test) the domain did not go off, and booting the firmware without
++	 * a power cycle hangs in its init. genpd refuses to power a domain off
++	 * until the system resume is complete, so cycle it from a freezable
++	 * work item, which only runs once tasks are thawed.
++	 */
++	if (readl(abox->sfr + ABOX_SPUS_CTRL0)) {
++		dev_info(dev, "domain stayed on, power cycling it after resume\n");
++		queue_work(system_freezable_wq, &abox->resume_work);
++		return 0;
++	}
+ 	return abox_power_up(abox);
+ }
+ 
+@@ -1275,6 +1307,7 @@ static int abox_probe(struct platform_device *pdev)
+ 	abox->dev = dev;
+ 	init_completion(&abox->boot_done);
+ 	spin_lock_init(&abox->ipc_lock);
++	INIT_WORK(&abox->resume_work, abox_resume_work);
+ 
+ 	abox->sfr = devm_platform_ioremap_resource_byname(pdev, "sfr");
+ 	if (IS_ERR(abox->sfr))

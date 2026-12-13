@@ -1,0 +1,54 @@
+From ef5eb4a610d82a43787f91e10340f53ab8011528 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 13 Dec 2026 19:36:25 +0000
+Subject: [PATCH 101/106] ASoC: samsung: dream_cs47l93: name the jack control
+ "Headphone Plug"
+
+With a "Headphone Jack" control PipeWire's ACP mapped the card's only
+output path to analog-output-headphones, tied to the jack: with the
+headphones unplugged the route and profile became unavailable and the sink
+vanished, although the kernel had switched to the loudspeaker. The kernel
+does the switching, so keep the plug state out of ACP's jack names. Also
+queue the jack work on system_dfl_wq (system_wq is deprecated).
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ sound/soc/samsung/dream_cs47l93.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/sound/soc/samsung/dream_cs47l93.c b/sound/soc/samsung/dream_cs47l93.c
+index 8709df092..6aa58c176 100644
+--- a/sound/soc/samsung/dream_cs47l93.c
++++ b/sound/soc/samsung/dream_cs47l93.c
+@@ -72,7 +72,7 @@ static void dream_jack_work_fn(struct work_struct *work)
+ static irqreturn_t dream_jd_irq(int irq, void *data)
+ {
+ 	/* the switch bounces: settle for 200 ms, then read the level */
+-	mod_delayed_work(system_wq, &dream_jack_work, msecs_to_jiffies(200));
++	mod_delayed_work(system_dfl_wq, &dream_jack_work, msecs_to_jiffies(200));
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -84,7 +84,12 @@ static int dream_jack_init(struct snd_soc_pcm_runtime *rtd,
+ 
+ 	dream_madera = priv->madera;
+ 	INIT_DELAYED_WORK(&dream_jack_work, dream_jack_work_fn);
+-	ret = snd_soc_card_jack_new(rtd->card, "Headphone Jack",
++	/*
++	 * Not "Headphone Jack": PipeWire's ACP would then treat the card's
++	 * only output path as headphones-only and drop the sink when they are
++	 * unplugged. The kernel switches between speaker and headphones itself.
++	 */
++	ret = snd_soc_card_jack_new(rtd->card, "Headphone Plug",
+ 				    SND_JACK_HEADPHONE, &dream_hp_jack);
+ 	if (ret)
+ 		return ret;
+@@ -240,7 +245,7 @@ static int dream_late_probe(struct snd_soc_card *card)
+ 	dream_set_output(card, dream_output);
+ 	/* the jack state at boot */
+ 	if (dream_jack_active)
+-		mod_delayed_work(system_wq, &dream_jack_work, 0);
++		mod_delayed_work(system_dfl_wq, &dream_jack_work, 0);
+ 	return 0;
+ }
+ 

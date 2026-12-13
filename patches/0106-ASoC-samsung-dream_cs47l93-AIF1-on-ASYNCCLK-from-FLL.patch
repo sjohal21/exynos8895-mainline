@@ -1,0 +1,124 @@
+From 6a6eaca7e6a749711155ded1a48437147449f48b Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 13 Dec 2026 21:23:25 +0000
+Subject: [PATCH 106/106] ASoC: samsung: dream_cs47l93: AIF1 on ASYNCCLK from
+ FLL2, HPOUT2 ground feedback
+
+AIF1 is an I2S clock consumer of the ABOX, whose clocks come from its own
+PLL, not from the codec's FLL1/MCLK1. The vendor kernel locks FLL2 to the
+AIF1 bit clock (FLL2 REFCLK_SRC = AIF1BCLK), runs ASYNCCLK from it, and
+puts AIF1 and the outputs on it (Output_Rate_1 = 0x4041); it also sets
+HP2_GND_SEL to 1 (reset value 5 references the wrong pin). On the Galaxy S8
+the headphones played with heavy, volume-scaled interference on SYSCLK
+with HP2_GND_SEL 5. Do as the vendor kernel.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ sound/soc/samsung/dream_cs47l93.c | 64 ++++++++++++++++++++++++++++++-
+ 1 file changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/samsung/dream_cs47l93.c b/sound/soc/samsung/dream_cs47l93.c
+index 6aa58c176..229fc9325 100644
+--- a/sound/soc/samsung/dream_cs47l93.c
++++ b/sound/soc/samsung/dream_cs47l93.c
+@@ -17,14 +17,23 @@
+ #include <linux/platform_device.h>
+ #include <linux/workqueue.h>
+ #include <sound/jack.h>
++#include <sound/pcm_params.h>
+ #include <sound/soc.h>
+ 
+ #include "../codecs/madera.h"
+ #include "exynos8895-abox.h"
+ 
+ #define SYSCLK_RATE	98304000
++#define ASYNCCLK_RATE	98304000
+ #define MCLK1_RATE	26000000
+ 
++/*
++ * Output_Rate_1 as the vendor kernel leaves it while the headphones play
++ * (0x4041): outputs clocked from ASYNCCLK, at ASYNCCLK rate 1.
++ */
++#define OUT_RATE_MASK		0x7800	/* bits 14:11, not in the mainline header */
++#define OUT_RATE_ASYNC_1	(8 << 11)
++
+ /*
+  * Headphone jack: the S8's jack switch is on the codec's JD2 pin (vendor DT
+  * cirrus,jd-use-jd2); raw status JD2 high = plugged in (measured on the
+@@ -146,8 +155,37 @@ static int dream_init(struct snd_soc_pcm_runtime *rtd)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/*
++	 * AIF1 is an I2S clock consumer of the ABOX, whose clocks come from
++	 * its own PLL, not from the codec's FLL1/MCLK1. Like the vendor kernel,
++	 * run AIF1 and the outputs on ASYNCCLK from FLL2, which is locked to the
++	 * AIF1 bit clock in hw_params (on SYSCLK the S8's headphones played with
++	 * heavy interference).
++	 */
++	ret = snd_soc_component_set_sysclk(codec, MADERA_CLK_ASYNCCLK_1,
++					   MADERA_CLK_SRC_FLL2, ASYNCCLK_RATE,
++					   SND_SOC_CLOCK_IN);
++	if (ret)
++		return ret;
++	ret = snd_soc_component_update_bits(codec, MADERA_OUTPUT_RATE_1,
++					    OUT_RATE_MASK | MADERA_OUT_CLK_SRC_MASK,
++					    OUT_RATE_ASYNC_1 | MADERA_OUTCLK_ASYNCCLK);
++	if (ret < 0)
++		return ret;
++
++	/*
++	 * HPOUT2 ground feedback: the vendor kernel sets HP2_GND_SEL to 1
++	 * (from its accessory detection setup); the reset value 5 makes the
++	 * headphone amplifier reference the wrong pin, which played with
++	 * static.
++	 */
++	ret = snd_soc_component_update_bits(codec, MADERA_OUTPUT_PATH_CONFIG_2,
++					    MADERA_HP2_GND_SEL_MASK, 1);
++	if (ret < 0)
++		return ret;
++
+ 	ret = snd_soc_dai_set_sysclk(snd_soc_rtd_to_codec(rtd, 0),
+-				     MADERA_CLK_SYSCLK_1, 0, 0);
++				     MADERA_CLK_ASYNCCLK_1, 0, 0);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -157,6 +195,29 @@ static int dream_init(struct snd_soc_pcm_runtime *rtd)
+ 	return 0;
+ }
+ 
++static int dream_hw_params(struct snd_pcm_substream *substream,
++			   struct snd_pcm_hw_params *params)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_component *codec = snd_soc_rtd_to_codec(rtd, 0)->component;
++	/* the ABOX bit clock: two slots of the sample width */
++	unsigned int bclk = params_rate(params) * params_channels(params) *
++			    params_width(params);
++	int ret;
++
++	/* FLL2 locks once the ABOX starts the bit clock at trigger time */
++	ret = snd_soc_component_set_pll(codec, MADERA_FLL2_REFCLK,
++					MADERA_FLL_SRC_AIF1BCLK, bclk,
++					ASYNCCLK_RATE);
++	if (ret)
++		dev_err(rtd->dev, "FLL2 from AIF1BCLK %u Hz: %d\n", bclk, ret);
++	return ret;
++}
++
++static const struct snd_soc_ops dream_ops = {
++	.hw_params	= dream_hw_params,
++};
++
+ SND_SOC_DAILINK_DEFS(uaif,
+ 	DAILINK_COMP_ARRAY(COMP_EMPTY()),
+ 	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "cs47l92-aif1"),
+@@ -171,6 +232,7 @@ static struct snd_soc_dai_link dream_dai[] = {
+ 				  SND_SOC_DAIFMT_CBC_CFC,
+ 		.init		= dream_init,
+ 		.exit		= dream_exit,
++		.ops		= &dream_ops,
+ 		.playback_only	= 1,
+ 		SND_SOC_DAILINK_REG(uaif),
+ 	},

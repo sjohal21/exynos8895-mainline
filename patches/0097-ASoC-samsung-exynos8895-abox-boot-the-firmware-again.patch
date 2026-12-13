@@ -1,0 +1,170 @@
+From 5f607194badd70b1fe00e9bbd1f186e47ccac718 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 12 Nov 2026 15:04:47 +0000
+Subject: [PATCH 097/106] ASoC: samsung: exynos8895-abox: boot the firmware
+ again after each stream
+
+The Calliope firmware plays one stream per boot. For the next PCM it
+reports "RDMA format was already set", RDMA0 then runs unthrottled
+through the buffer, and every period ends in an XRUN; PipeWire, which
+always opens the device more than once, loops in XRUN. The vendor kernel
+powers the A-Box down when idle and downloads and boots the firmware on
+every runtime resume, so it never sees this.
+
+Do the same when a PCM is closed: suspend the firmware, power the A-Box
+domain off and on, set up CMU_ABOX again and boot the firmware. Restarting
+only the Cortex-A7 is not enough (the firmware hangs in its init).
+restart_firmware=0 turns it off.
+---
+ sound/soc/samsung/exynos8895-abox.c | 87 ++++++++++++++++++++++++++---
+ 1 file changed, 79 insertions(+), 8 deletions(-)
+
+diff --git a/sound/soc/samsung/exynos8895-abox.c b/sound/soc/samsung/exynos8895-abox.c
+index 134c25c69..d340b4941 100644
+--- a/sound/soc/samsung/exynos8895-abox.c
++++ b/sound/soc/samsung/exynos8895-abox.c
+@@ -229,6 +229,7 @@ struct abox {
+ 	resource_size_t sram_size;
+ 	struct regmap *pmu;
+ 	struct iommu_domain *domain;
++	int irq;
+ 
+ 	void *dram;
+ 	dma_addr_t dram_phys;	/* DMA addresses */
+@@ -508,15 +509,11 @@ static int abox_alias(struct abox *abox, unsigned long iova, dma_addr_t dma,
+ 	return 0;
+ }
+ 
+-static int abox_boot(struct abox *abox)
++static int abox_boot(struct abox *abox, bool again)
+ {
+ 	u32 status;
+ 	int ret, i;
+ 
+-	ret = abox_cmu_init(abox);
+-	if (ret)
+-		return ret;
+-
+ 	/* hold the Cortex-A7 while its memories are filled */
+ 	regmap_update_bits(abox->pmu, PMU_CA7_OPTION, CA7_ENABLE_CPU, 0);
+ 	regmap_update_bits(abox->pmu, PMU_CA7_CONFIGURATION, CA7_LOCAL_PWR_CFG, 0);
+@@ -545,7 +542,7 @@ static int abox_boot(struct abox *abox)
+ 		ret = abox_load(abox, abox_extra_fw[i].name,
+ 				abox->dram + abox_extra_fw[i].offset,
+ 				SZ_1M, false);
+-		if (ret)
++		if (ret && !again)
+ 			dev_warn(abox->dev, "%s: %d\n", abox_extra_fw[i].name, ret);
+ 	}
+ 	dev_dbg(abox->dev, "dram %pad, iova %#x -> %pa\n", &abox->dram_phys,
+@@ -580,7 +577,8 @@ static int abox_boot(struct abox *abox)
+ 		abox_dump_log(abox);
+ 		return -ETIMEDOUT;
+ 	}
+-	dev_info(abox->dev, "Calliope firmware %c%c%c%c running\n",
++	if (!again)
++		dev_info(abox->dev, "Calliope firmware %c%c%c%c running\n",
+ 		 abox->version >> 24, abox->version >> 16 & 0xff,
+ 		 abox->version >> 8 & 0xff, abox->version & 0xff);
+ 
+@@ -811,6 +809,76 @@ static int abox_pcm_open(struct snd_soc_component *component,
+ 	return abox_pcm_ipc(abox, PCM_PLTDAI_OPEN, &msg);
+ }
+ 
++/*
++ * The firmware plays one stream per boot: after a PCM is closed it never
++ * enables RDMA0 for the next one at the stream rate ("RDMA format was already
++ * set"), the RDMA then runs unthrottled through the buffer and ALSA sees an
++ * XRUN on every period. The vendor kernel never runs into this, because it
++ * powers the A-Box down when idle and downloads and boots the firmware again
++ * on every runtime resume. Do the same: suspend the firmware, power the
++ * A-Box domain off and on (a restart of the Cortex-A7 alone hangs in the
++ * firmware's init: the A-Box timer, GIC and mailbox keep their state), set
++ * up CMU_ABOX again and boot the firmware. The SysMMU follows the domain
++ * through its runtime PM link.
++ */
++static bool restart_firmware = true;
++module_param(restart_firmware, bool, 0644);
++MODULE_PARM_DESC(restart_firmware, "boot the firmware again after each stream");
++
++static void abox_restart(struct abox *abox)
++{
++	struct abox_ipc_msg msg = { .ipcid = IPC_SYSTEM };
++	ktime_t start = ktime_get();
++	int ret, refs, i;
++
++	if (!restart_firmware)
++		return;
++
++	msg.msg.system.msgtype = ABOX_SUSPEND;
++	abox_ipc(abox, &msg);
++	/* the vendor driver waits for the Cortex-A7 to reach WFI */
++	usleep_range(2000, 3000);
++
++	abox->booted = false;
++	abox->version = 0;	/* no IPC until BOOT_DONE */
++	regmap_update_bits(abox->pmu, PMU_CA7_OPTION, CA7_ENABLE_CPU, 0);
++	regmap_update_bits(abox->pmu, PMU_CA7_CONFIGURATION, CA7_LOCAL_PWR_CFG, 0);
++
++	/*
++	 * No A-Box register access while the domain is off. ASoC holds a
++	 * runtime PM reference for the open PCM: drop it too for the cycle,
++	 * and give the SysMMU (suspended after us through the device link)
++	 * time to go down so the domain powers off.
++	 */
++	disable_irq(abox->irq);
++	refs = atomic_read(&abox->dev->power.usage_count);
++	for (i = 1; i < refs; i++)
++		pm_runtime_put_noidle(abox->dev);
++	pm_runtime_put_sync(abox->dev);
++	msleep(20);
++	ret = pm_runtime_resume_and_get(abox->dev);
++	for (i = 1; i < refs; i++)
++		pm_runtime_get_noresume(abox->dev);
++	enable_irq(abox->irq);
++	if (ret) {
++		dev_err(abox->dev, "power on failed: %d\n", ret);
++		return;
++	}
++	dev_dbg(abox->dev, "power cycled (%d refs): rdma0 ctrl %08x (0x00400000 after reset)\n",
++		refs, readl(abox->sfr + ABOX_RDMA0_CTRL));
++
++	ret = abox_cmu_init(abox);
++	ret = ret ?: abox_boot(abox, true);
++	if (ret) {
++		dev_err(abox->dev, "firmware restart failed: %d\n", ret);
++		return;
++	}
++	abox_configure(abox);
++	abox->booted = true;
++	dev_dbg(abox->dev, "firmware restarted in %lld us\n",
++		ktime_us_delta(ktime_get(), start));
++}
++
+ static int abox_pcm_close(struct snd_soc_component *component,
+ 			  struct snd_pcm_substream *substream)
+ {
+@@ -819,6 +887,7 @@ static int abox_pcm_close(struct snd_soc_component *component,
+ 
+ 	abox_pcm_ipc(abox, PCM_PLTDAI_CLOSE, &msg);
+ 	abox->substream = NULL;
++	abox_restart(abox);
+ 	return 0;
+ }
+ 
+@@ -1051,12 +1120,14 @@ static int abox_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "memory setup\n");
+ 
++	abox->irq = irq;
+ 	ret = devm_request_irq(dev, irq, abox_irq, 0, dev_name(dev), abox);
+ 	if (ret)
+ 		return ret;
+ 
+ 	dev_info(dev, "ABOX version %08x\n", readl(abox->sfr + ABOX_VERSION));
+-	ret = abox_boot(abox);
++	ret = abox_cmu_init(abox);
++	ret = ret ?: abox_boot(abox, false);
+ 	if (ret) {
+ 		/* bring-up: stay bound and powered for inspection */
+ 		dev_err(dev, "boot failed: %d\n", ret);

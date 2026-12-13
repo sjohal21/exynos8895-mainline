@@ -1,0 +1,197 @@
+From e995fd11f9dd0063d823b1487dca11ae89ddaaa4 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 12 Nov 2026 18:24:25 +0000
+Subject: [PATCH 102/106] ASoC: samsung: exynos8895-abox: system suspend and
+ resume
+
+genpd powers pd_abox off during system sleep once all its devices are
+suspended, with the firmware running and CMU_ABOX losing its setup; the
+first A-Box register access after resume then hangs the bus. Split the
+firmware restart into power down (firmware and Cortex-A7 stopped, CMU/SYSREG
+saved, pins to sleep, interrupt off) and power up (the reverse, firmware
+booted again) and use them as the system sleep callbacks. With a PCM open,
+refuse to suspend for now.
+---
+ sound/soc/samsung/exynos8895-abox.c | 126 +++++++++++++++++++++-------
+ 1 file changed, 96 insertions(+), 30 deletions(-)
+
+diff --git a/sound/soc/samsung/exynos8895-abox.c b/sound/soc/samsung/exynos8895-abox.c
+index 899460a57..6778bc187 100644
+--- a/sound/soc/samsung/exynos8895-abox.c
++++ b/sound/soc/samsung/exynos8895-abox.c
+@@ -235,6 +235,7 @@ struct abox {
+ 	int irq;
+ 	struct device *pd_devs[2];	/* SysMMU, pin controller: same domain */
+ 	u32 pd_save[64];
++	bool suspended;			/* system sleep: firmware stopped */
+ 
+ 	void *dram;
+ 	dma_addr_t dram_phys;	/* DMA addresses */
+@@ -899,19 +900,17 @@ static int abox_pd_restore(struct abox *abox)
+ 	return 0;
+ }
+ 
+-static bool restart_firmware = true;
+-module_param(restart_firmware, bool, 0644);
+-MODULE_PARM_DESC(restart_firmware, "boot the firmware again after each stream");
+-
+-static void abox_restart(struct abox *abox)
++/*
++ * The two halves of a firmware restart, also used for system suspend:
++ * power down stops the firmware and the Cortex-A7, saves what the vendor PMU
++ * CAL saves and leaves the domain free to power off; power up restores it and
++ * boots the firmware again (the domain is back on).
++ */
++static void abox_power_down(struct abox *abox)
+ {
+ 	struct abox_ipc_msg msg = { .ipcid = IPC_SYSTEM };
+-	ktime_t start = ktime_get();
+-	int ret, refs, i, try;
+ 	u32 status;
+-
+-	if (!restart_firmware)
+-		return;
++	int ret;
+ 
+ 	msg.msg.system.msgtype = ABOX_SUSPEND;
+ 	abox_ipc(abox, &msg);
+@@ -933,15 +932,60 @@ static void abox_restart(struct abox *abox)
+ 	regmap_update_bits(abox->pmu, PMU_CA7_OPTION, CA7_OPTION_PD_BIT16,
+ 			   CA7_OPTION_PD_BIT16);
+ 
+-	/*
+-	 * No A-Box register access while the domain is off. ASoC holds a
+-	 * runtime PM reference for the open PCM: drop it too for the cycle.
+-	 * The SysMMU and the pin controller are suspended after us through
+-	 * their device links, asynchronously: suspend them here and check the
+-	 * domain really went off (SPUS_CTRL0 is 0 after a reset).
+-	 */
++	/* no A-Box register access while the domain is off */
+ 	disable_irq(abox->irq);
+ 	pinctrl_pm_select_sleep_state(abox->dev);
++}
++
++static int abox_power_up(struct abox *abox)
++{
++	int ret;
++
++	/* the pin registers were lost; abox_boot() releases the pad retention */
++	pinctrl_pm_select_default_state(abox->dev);
++	enable_irq(abox->irq);
++
++	ret = abox_pd_restore(abox);
++	ret = ret ?: abox_cmu_init(abox);
++	ret = ret ?: abox_boot(abox, true);
++	if (ret) {
++		dev_err(abox->dev, "firmware restart failed: %d\n", ret);
++		return ret;
++	}
++	abox_configure(abox);
++	abox->booted = true;
++	return 0;
++}
++
++static bool restart_firmware = true;
++module_param(restart_firmware, bool, 0644);
++MODULE_PARM_DESC(restart_firmware, "boot the firmware again after each stream");
++
++/*
++ * The firmware plays one stream per boot: after a PCM is closed it never
++ * enables RDMA0 for the next one at the stream rate. The vendor kernel powers
++ * the A-Box down when idle and downloads and boots the firmware again on every
++ * runtime resume. Do the same: power the domain off and on (a restart of the
++ * Cortex-A7 alone hangs in the firmware's init), set up CMU_ABOX again and
++ * boot the firmware. The SysMMU and the pin controller follow the domain
++ * through their runtime PM links.
++ */
++static void abox_restart(struct abox *abox)
++{
++	ktime_t start = ktime_get();
++	int ret, refs, i, try;
++
++	if (!restart_firmware)
++		return;
++
++	abox_power_down(abox);
++
++	/*
++	 * ASoC holds a runtime PM reference for the open PCM: drop it too for
++	 * the cycle. The SysMMU and the pin controller are suspended after us
++	 * through their device links, asynchronously: suspend them here and
++	 * check the domain really went off (SPUS_CTRL0 is 0 after a reset).
++	 */
+ 	refs = atomic_read(&abox->dev->power.usage_count);
+ 	for (i = 1; i < refs; i++)
+ 		pm_runtime_put_noidle(abox->dev);
+@@ -964,9 +1008,6 @@ static void abox_restart(struct abox *abox)
+ 	}
+ 	for (i = 1; i < refs; i++)
+ 		pm_runtime_get_noresume(abox->dev);
+-	/* the pin registers were lost; abox_boot() releases the pad retention */
+-	pinctrl_pm_select_default_state(abox->dev);
+-	enable_irq(abox->irq);
+ 	if (ret) {
+ 		dev_err(abox->dev, "power on failed: %d\n", ret);
+ 		return;
+@@ -975,19 +1016,43 @@ static void abox_restart(struct abox *abox)
+ 		refs, try + 1, ktime_us_delta(ktime_get(), start),
+ 		readl(abox->sfr + ABOX_SPUS_CTRL0));
+ 
+-	ret = abox_pd_restore(abox);
+-	ret = ret ?: abox_cmu_init(abox);
+-	ret = ret ?: abox_boot(abox, true);
+-	if (ret) {
+-		dev_err(abox->dev, "firmware restart failed: %d\n", ret);
+-		return;
++	if (!abox_power_up(abox))
++		dev_dbg(abox->dev, "firmware restarted in %lld us\n",
++			ktime_us_delta(ktime_get(), start));
++}
++
++/*
++ * System sleep: genpd powers pd_abox off once all its devices are suspended,
++ * so stop the firmware and save the CMU first, and boot it again on resume.
++ * Not with a PCM open yet: the firmware would lose the stream's setup.
++ */
++static int abox_suspend(struct device *dev)
++{
++	struct abox *abox = dev_get_drvdata(dev);
++
++	if (abox->substream) {
++		dev_info(dev, "a PCM is open, not suspending\n");
++		return -EBUSY;
+ 	}
+-	abox_configure(abox);
+-	abox->booted = true;
+-	dev_dbg(abox->dev, "firmware restarted in %lld us\n",
+-		ktime_us_delta(ktime_get(), start));
++	if (!abox->booted)
++		return 0;
++	abox_power_down(abox);
++	abox->suspended = true;
++	return 0;
+ }
+ 
++static int abox_resume(struct device *dev)
++{
++	struct abox *abox = dev_get_drvdata(dev);
++
++	if (!abox->suspended)
++		return 0;
++	abox->suspended = false;
++	return abox_power_up(abox);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(abox_pm_ops, abox_suspend, abox_resume);
++
+ static int abox_pcm_close(struct snd_soc_component *component,
+ 			  struct snd_pcm_substream *substream)
+ {
+@@ -1290,6 +1355,7 @@ static struct platform_driver abox_driver = {
+ 	.driver = {
+ 		.name = "exynos8895-abox",
+ 		.of_match_table = abox_of_match,
++		.pm = pm_sleep_ptr(&abox_pm_ops),
+ 	},
+ 	.probe = abox_probe,
+ };

@@ -1,0 +1,197 @@
+From 523a47173ebb74e9378ad9268c13bc36c4a18aca Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 13 Dec 2026 19:36:19 +0000
+Subject: [PATCH 100/106] ASoC: samsung: dream_cs47l93: headphone jack
+ detection
+
+The S8's jack switch is on the codec's JD2 pin (vendor cirrus,jd-use-jd2);
+raw status JD2 high = plugged in, as measured on the phone. The Madera IRQ
+chip has no JD2 interrupts, but JD1 toggles on every plug and unplug too:
+on a JD1 interrupt, debounced 200 ms, read JD2, report a "Headphone Jack"
+and, with jack_switch=1 (default), switch the output: headphones when
+plugged in, the loudspeaker when not. Writes to the Output control are
+ignored while the jack decides, so alsactl restore can't bring back a stale
+output.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ sound/soc/samsung/dream_cs47l93.c | 117 ++++++++++++++++++++++++++++--
+ 1 file changed, 112 insertions(+), 5 deletions(-)
+
+diff --git a/sound/soc/samsung/dream_cs47l93.c b/sound/soc/samsung/dream_cs47l93.c
+index e589c8235..8709df092 100644
+--- a/sound/soc/samsung/dream_cs47l93.c
++++ b/sound/soc/samsung/dream_cs47l93.c
+@@ -6,15 +6,17 @@
+  * ABOX is the I2S clock master of both. The codec runs SYSCLK at
+  * 98.304 MHz from FLL1, locked to MCLK1 (26 MHz from the SoC's XCLKOUT), as
+  * the vendor kernel does. One stream plays on either output, chosen with
+- * the "Output" control: without jack detection there is no automatic
+- * switch yet.
++ * the "Output" control, or by the headphone jack (jack_switch=1, default).
+  */
+ 
++#include <linux/irqchip/irq-madera.h>
+ #include <linux/mfd/madera/core.h>
+ #include <linux/mfd/madera/registers.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/workqueue.h>
++#include <sound/jack.h>
+ #include <sound/soc.h>
+ 
+ #include "../codecs/madera.h"
+@@ -23,6 +25,98 @@
+ #define SYSCLK_RATE	98304000
+ #define MCLK1_RATE	26000000
+ 
++/*
++ * Headphone jack: the S8's jack switch is on the codec's JD2 pin (vendor DT
++ * cirrus,jd-use-jd2); raw status JD2 high = plugged in (measured on the
++ * phone: 0x1886 = 0x0225 plugged, 0x022a unplugged). There is no mainline
++ * Madera accessory detection driver, so only plug/unplug is handled here.
++ */
++static bool jack_switch = true;
++module_param(jack_switch, bool, 0644);
++MODULE_PARM_DESC(jack_switch, "headphone jack selects the output (Output control writes ignored)");
++
++static struct snd_soc_card dream_card;
++static struct snd_soc_jack dream_hp_jack;
++static struct delayed_work dream_jack_work;
++static struct madera *dream_madera;
++static bool dream_jack_active;
++static void dream_set_output(struct snd_soc_card *card, enum abox_output output);
++static enum abox_output dream_output = ABOX_OUTPUT_UAIF4;
++
++static void dream_jack_work_fn(struct work_struct *work)
++{
++	struct snd_soc_card *card = &dream_card;
++	enum abox_output out;
++	struct snd_kcontrol *kctl;
++	unsigned int val;
++	bool in;
++
++	if (regmap_read(dream_madera->regmap, MADERA_IRQ1_RAW_STATUS_7, &val))
++		return;
++	in = val & MADERA_JD2_RISE_STS1;
++	snd_soc_jack_report(&dream_hp_jack, in ? SND_JACK_HEADPHONE : 0,
++			    SND_JACK_HEADPHONE);
++	dev_info(card->dev, "headphones %s\n", in ? "plugged in" : "unplugged");
++	if (!jack_switch)
++		return;
++
++	out = in ? ABOX_OUTPUT_UAIF0 : ABOX_OUTPUT_UAIF4;
++	if (out == dream_output)
++		return;
++	dream_set_output(card, out);
++	kctl = snd_soc_card_get_kcontrol(card, "Output");
++	if (kctl)
++		snd_ctl_notify(card->snd_card, SNDRV_CTL_EVENT_MASK_VALUE, &kctl->id);
++}
++
++static irqreturn_t dream_jd_irq(int irq, void *data)
++{
++	/* the switch bounces: settle for 200 ms, then read the level */
++	mod_delayed_work(system_wq, &dream_jack_work, msecs_to_jiffies(200));
++	return IRQ_HANDLED;
++}
++
++static int dream_jack_init(struct snd_soc_pcm_runtime *rtd,
++			   struct snd_soc_component *codec)
++{
++	struct madera_priv *priv = snd_soc_component_get_drvdata(codec);
++	int ret;
++
++	dream_madera = priv->madera;
++	INIT_DELAYED_WORK(&dream_jack_work, dream_jack_work_fn);
++	ret = snd_soc_card_jack_new(rtd->card, "Headphone Jack",
++				    SND_JACK_HEADPHONE, &dream_hp_jack);
++	if (ret)
++		return ret;
++	/*
++	 * The Madera IRQ chip has no JD2 interrupts; JD1 toggles on every plug
++	 * and unplug too (a moment after JD2), so it triggers the debounced
++	 * read of the JD2 level.
++	 */
++	ret = madera_request_irq(dream_madera, MADERA_IRQ_JD1_RISE,
++				 "Headphone jack rise", dream_jd_irq, NULL);
++	if (ret)
++		return ret;
++	ret = madera_request_irq(dream_madera, MADERA_IRQ_JD1_FALL,
++				 "Headphone jack fall", dream_jd_irq, NULL);
++	if (ret) {
++		madera_free_irq(dream_madera, MADERA_IRQ_JD1_RISE, NULL);
++		return ret;
++	}
++	dream_jack_active = true;
++	return 0;
++}
++
++static void dream_exit(struct snd_soc_pcm_runtime *rtd)
++{
++	if (!dream_jack_active)
++		return;
++	madera_free_irq(dream_madera, MADERA_IRQ_JD1_FALL, NULL);
++	madera_free_irq(dream_madera, MADERA_IRQ_JD1_RISE, NULL);
++	cancel_delayed_work_sync(&dream_jack_work);
++	dream_jack_active = false;
++}
++
+ static int dream_init(struct snd_soc_pcm_runtime *rtd)
+ {
+ 	struct snd_soc_component *codec = snd_soc_rtd_to_codec(rtd, 0)->component;
+@@ -47,8 +141,15 @@ static int dream_init(struct snd_soc_pcm_runtime *rtd)
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	return snd_soc_dai_set_sysclk(snd_soc_rtd_to_codec(rtd, 0),
+-				      MADERA_CLK_SYSCLK_1, 0, 0);
++	ret = snd_soc_dai_set_sysclk(snd_soc_rtd_to_codec(rtd, 0),
++				     MADERA_CLK_SYSCLK_1, 0, 0);
++	if (ret)
++		return ret;
++
++	ret = dream_jack_init(rtd, codec);
++	if (ret)
++		dev_warn(rtd->dev, "no headphone jack detection: %d\n", ret);
++	return 0;
+ }
+ 
+ SND_SOC_DAILINK_DEFS(uaif,
+@@ -64,6 +165,7 @@ static struct snd_soc_dai_link dream_dai[] = {
+ 		.dai_fmt	= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+ 				  SND_SOC_DAIFMT_CBC_CFC,
+ 		.init		= dream_init,
++		.exit		= dream_exit,
+ 		.playback_only	= 1,
+ 		SND_SOC_DAILINK_REG(uaif),
+ 	},
+@@ -82,7 +184,6 @@ static const struct snd_soc_dapm_route dream_routes[] = {
+ 
+ static const char * const dream_outputs[] = { "Headphones", "Speaker" };
+ static SOC_ENUM_SINGLE_EXT_DECL(dream_output_enum, dream_outputs);
+-static enum abox_output dream_output = ABOX_OUTPUT_UAIF4;
+ 
+ static void dream_set_output(struct snd_soc_card *card,
+ 				 enum abox_output output)
+@@ -119,6 +220,9 @@ static int dream_output_put(struct snd_kcontrol *kcontrol,
+ 
+ 	if (item >= ARRAY_SIZE(dream_outputs))
+ 		return -EINVAL;
++	/* the jack decides (also keeps alsactl restore from undoing it) */
++	if (jack_switch && dream_jack_active)
++		return 0;
+ 	if (item == dream_output)
+ 		return 0;
+ 
+@@ -134,6 +238,9 @@ static const struct snd_kcontrol_new dream_controls[] = {
+ static int dream_late_probe(struct snd_soc_card *card)
+ {
+ 	dream_set_output(card, dream_output);
++	/* the jack state at boot */
++	if (dream_jack_active)
++		mod_delayed_work(system_wq, &dream_jack_work, 0);
+ 	return 0;
+ }
+ 
