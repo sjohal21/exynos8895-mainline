@@ -1,0 +1,105 @@
+From 38f2ea08e8c60234f2a826256a29d7874e1c0cfe Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 13 Dec 2026 21:12:58 +0000
+Subject: [PATCH 95/96] misc: bcm4773: mount matrix for the accelerometer and
+ gyroscope
+
+The hub firmware remaps its axes by samsung,accel-position, but the result
+isn't always oriented as Linux expects: on the Galaxy S8 (position 0, as in
+Samsung's DT) iio-sensor-proxy turned the screen upside down in portrait
+and landscape. Read the standard mount-matrix property and expose it as
+in_accel_mount_matrix / in_anglvel_mount_matrix, which iio-sensor-proxy
+applies.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../bindings/iio/brcm,bcm4773-sensorhub.yaml  |  5 +++
+ drivers/misc/bcm4773/bcm4773-ssp.c            | 41 ++++++++++++++++---
+ 2 files changed, 40 insertions(+), 6 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/iio/brcm,bcm4773-sensorhub.yaml b/Documentation/devicetree/bindings/iio/brcm,bcm4773-sensorhub.yaml
+index 2abab5448..625c78d4d 100644
+--- a/Documentation/devicetree/bindings/iio/brcm,bcm4773-sensorhub.yaml
++++ b/Documentation/devicetree/bindings/iio/brcm,bcm4773-sensorhub.yaml
+@@ -59,6 +59,11 @@ properties:
+     description: Mounting orientation of the accelerometer and gyroscope,
+       as numbered by the hub firmware.
+ 
++  mount-matrix:
++    description: Orientation of the accelerometer and gyroscope readings, as
++      the hub firmware delivers them after samsung,accel-position, relative
++      to the device (see iio/mount-matrix.txt).
++
+   samsung,mag-position:
+     $ref: /schemas/types.yaml#/definitions/uint32
+     maximum: 7
+diff --git a/drivers/misc/bcm4773/bcm4773-ssp.c b/drivers/misc/bcm4773/bcm4773-ssp.c
+index 3495a6210..db751b9e2 100644
+--- a/drivers/misc/bcm4773/bcm4773-ssp.c
++++ b/drivers/misc/bcm4773/bcm4773-ssp.c
+@@ -185,6 +185,7 @@ struct bcm4773_ssp {
+ 	struct delayed_work idle_work;
+ 
+ 	u8 acc_pos, mag_pos, glass_type;
++	struct iio_mount_matrix orientation;	/* accelerometer, gyroscope */
+ 	u8 mag_matrix[27];
+ 	bool have_mag_matrix;
+ 
+@@ -811,16 +812,41 @@ static const struct iio_info ssp_iio_info = {
+ 				    BIT(IIO_CHAN_INFO_SAMP_FREQ),	\
+ }
+ 
++static const struct iio_mount_matrix *
++ssp_get_mount_matrix(const struct iio_dev *indio_dev,
++		     const struct iio_chan_spec *chan)
++{
++	struct ssp_sensor *s = iio_priv(indio_dev);
++
++	return &s->ssp->orientation;
++}
++
++static const struct iio_chan_spec_ext_info ssp_motion_ext_info[] = {
++	IIO_MOUNT_MATRIX(IIO_SHARED_BY_DIR, ssp_get_mount_matrix),
++	{ }
++};
++
++#define SSP_MOTION_AXIS(_type, _axis, _addr) {				\
++	.type = _type,							\
++	.modified = 1,							\
++	.channel2 = IIO_MOD_##_axis,					\
++	.address = _addr,						\
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),			\
++	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE) |		\
++				    BIT(IIO_CHAN_INFO_SAMP_FREQ),	\
++	.ext_info = ssp_motion_ext_info,				\
++}
++
+ static const struct iio_chan_spec ssp_accel_channels[] = {
+-	SSP_AXIS(IIO_ACCEL, X, 0),
+-	SSP_AXIS(IIO_ACCEL, Y, 1),
+-	SSP_AXIS(IIO_ACCEL, Z, 2),
++	SSP_MOTION_AXIS(IIO_ACCEL, X, 0),
++	SSP_MOTION_AXIS(IIO_ACCEL, Y, 1),
++	SSP_MOTION_AXIS(IIO_ACCEL, Z, 2),
+ };
+ 
+ static const struct iio_chan_spec ssp_gyro_channels[] = {
+-	SSP_AXIS(IIO_ANGL_VEL, X, 0),
+-	SSP_AXIS(IIO_ANGL_VEL, Y, 1),
+-	SSP_AXIS(IIO_ANGL_VEL, Z, 2),
++	SSP_MOTION_AXIS(IIO_ANGL_VEL, X, 0),
++	SSP_MOTION_AXIS(IIO_ANGL_VEL, Y, 1),
++	SSP_MOTION_AXIS(IIO_ANGL_VEL, Z, 2),
+ };
+ 
+ static const struct iio_chan_spec ssp_magn_channels[] = {
+@@ -985,6 +1011,9 @@ int bcm4773_ssp_init(struct bcm4773 *bcm)
+ 		ssp->mag_pos = v;
+ 	if (!of_property_read_u32(dev->of_node, "samsung,glass-type", &v))
+ 		ssp->glass_type = v;
++	ret = iio_read_mount_matrix(dev, &ssp->orientation);
++	if (ret)
++		return ret;
+ 	ssp->have_mag_matrix = !of_property_read_u8_array(dev->of_node,
+ 				"samsung,mag-matrix", ssp->mag_matrix,
+ 				sizeof(ssp->mag_matrix));
