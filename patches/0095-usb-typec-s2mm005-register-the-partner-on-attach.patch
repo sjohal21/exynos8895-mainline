@@ -1,0 +1,105 @@
+From 4b61f0cb2825e1813a922e229d49922f4c888172 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 14 Dec 2026 14:59:18 +0000
+Subject: [PATCH] usb: typec: s2mm005: register the partner on attach
+
+The driver switched the data and power roles on attach but never
+registered a partner, so /sys/class/typec only had port0 and nothing in
+userspace saw a cable come or go. USB mode managers (usb-signaller, the
+mainline successor of usb-moded) watch the typec subsystem for the
+partner's add and remove events to offer the USB mode choice.
+
+Register a partner when the chip reports a source or sink state and
+unregister it on detach and on removal. The chip tells us nothing about
+the partner beyond its presence, so the description stays empty.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/usb/typec/s2mm005.c | 46 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+diff --git a/drivers/usb/typec/s2mm005.c b/drivers/usb/typec/s2mm005.c
+index 69ef8f7a5..bfcf3bebf 100644
+--- a/drivers/usb/typec/s2mm005.c
++++ b/drivers/usb/typec/s2mm005.c
+@@ -78,6 +78,8 @@ struct s2mm005 {
+ 	struct i2c_client *client;
+ 	struct usb_role_switch *role_sw;
+ 	struct typec_port *port;
++	/* what is attached to the port, NULL when detached */
++	struct typec_partner *partner;
+ 	struct regulator *vbus;
+ 	struct power_supply *psy;
+ 	/* protects the state below */
+@@ -162,6 +164,26 @@ static void s2mm005_set_vbus(struct s2mm005 *s2mm, bool on)
+ 	s2mm->vbus_on = on;
+ }
+ 
++static void s2mm005_register_partner(struct s2mm005 *s2mm)
++{
++	struct typec_partner_desc desc = { };
++	struct typec_partner *partner;
++
++	partner = typec_register_partner(s2mm->port, &desc);
++	if (IS_ERR(partner)) {
++		dev_err(s2mm->dev, "failed to register the partner: %pe\n",
++			partner);
++		return;
++	}
++	s2mm->partner = partner;
++}
++
++static void s2mm005_unregister_partner(struct s2mm005 *s2mm)
++{
++	typec_unregister_partner(s2mm->partner);
++	s2mm->partner = NULL;
++}
++
+ /* called with the lock held */
+ static void s2mm005_set_role(struct s2mm005 *s2mm, enum usb_role role)
+ {
+@@ -202,6 +224,16 @@ static void s2mm005_set_role(struct s2mm005 *s2mm, enum usb_role role)
+ 		break;
+ 	}
+ 
++	/*
++	 * Report the attach as a partner of the port, so userspace sees the
++	 * cable come and go (the typec class sends uevents for it). The chip
++	 * doesn't tell us more about the partner than that it is there.
++	 */
++	if (role == USB_ROLE_NONE)
++		s2mm005_unregister_partner(s2mm);
++	else if (!s2mm->partner)
++		s2mm005_register_partner(s2mm);
++
+ 	s2mm->role = role;
+ }
+ 
+@@ -474,6 +506,16 @@ static void s2mm005_unregister_port(void *data)
+ 	typec_unregister_port(data);
+ }
+ 
++/* runs before the port is unregistered (devm actions go in reverse) */
++static void s2mm005_detach_partner(void *data)
++{
++	struct s2mm005 *s2mm = data;
++
++	mutex_lock(&s2mm->lock);
++	s2mm005_unregister_partner(s2mm);
++	mutex_unlock(&s2mm->lock);
++}
++
+ static void s2mm005_vbus_off(void *data)
+ {
+ 	struct s2mm005 *s2mm = data;
+@@ -547,6 +589,10 @@ static int s2mm005_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = devm_add_action_or_reset(dev, s2mm005_detach_partner, s2mm);
++	if (ret)
++		return ret;
++
+ 	ret = devm_add_action_or_reset(dev, s2mm005_vbus_off, s2mm);
+ 	if (ret)
+ 		return ret;
