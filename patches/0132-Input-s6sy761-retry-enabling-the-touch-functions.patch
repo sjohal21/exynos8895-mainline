@@ -1,0 +1,66 @@
+From 596b897f4b20fe4fb168cf8800d2131e175d31e1 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 21:28:33 +0000
+Subject: [PATCH 132/133] Input: s6sy761 - retry enabling the touch functions
+
+On one boot of a Galaxy S8 the controller reported boot complete and a
+running application, then didn't acknowledge the next write, the one to
+the touch function register:
+
+  s6sy761 3-0048: enabling touch failed: -6
+
+The probe failed and the phone had no touch until the driver was bound
+again. Of the logged boots this was 1 of the 9 where the controller
+reported boot complete without a power cycle by the driver, and none of
+the 74 with one.
+
+Try the write for up to a second, as for the boot status before it, and
+log when it took more than one try. Resume uses the same code.
+
+Tested on a Galaxy S8 (SM-G950F): touch came up on 9 of 9 reboots, 500 of
+500 binds and 5 of 5 suspend-to-idle cycles. The missing acknowledge did
+not occur in any of them, so the retry itself has not been seen to run.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/input/touchscreen/s6sy761.c | 23 ++++++++++++++++++-----
+ 1 file changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index 38eeda5a9..604139897 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -410,15 +410,28 @@ static int s6sy761_power_on(struct s6sy761_data *sdata)
+ 		return -ENODEV;
+ 	}
+ 
+-	/* touch, palm and wet detection, the vendor driver's default */
+-	ret = i2c_smbus_write_word_data(sdata->client,
+-					S6SY761_TOUCH_FUNCTION,
+-					S6SY761_MASK_TOUCH | S6SY761_MASK_PALM |
+-					S6SY761_MASK_WET);
++	/*
++	 * Touch, palm and wet detection, the vendor driver's default. Just
++	 * after the application has started the controller may not acknowledge
++	 * the write (-ENXIO, seen on the Galaxy S8): try for up to a second.
++	 */
++	for (tries = 0; tries < 50; tries++) {
++		ret = i2c_smbus_write_word_data(sdata->client,
++						S6SY761_TOUCH_FUNCTION,
++						S6SY761_MASK_TOUCH |
++						S6SY761_MASK_PALM |
++						S6SY761_MASK_WET);
++		if (!ret)
++			break;
++		msleep(20);
++	}
+ 	if (ret) {
+ 		dev_err(&sdata->client->dev, "enabling touch failed: %d\n", ret);
+ 		return ret;
+ 	}
++	if (tries)
++		dev_info(&sdata->client->dev, "enabling touch took %d tries\n",
++			 tries + 1);
+ 
+ 	return 0;
+ }
