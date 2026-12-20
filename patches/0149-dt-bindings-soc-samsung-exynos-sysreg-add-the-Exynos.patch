@@ -1,0 +1,27 @@
+From f27a6c7dbd4ea0bf6e547a1feb1d199defb309a7 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 20 Dec 2026 14:43:16 +0000
+Subject: [PATCH 149/163] dt-bindings: soc: samsung: exynos-sysreg: add the
+ Exynos8895 DPU sysreg
+
+The display path is rebuilt after system sleep through the DPU block's
+system registers. Like the other Exynos8895 sysregs it is also a syscon;
+it has no gate clock of its own.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../devicetree/bindings/soc/samsung/samsung,exynos-sysreg.yaml   | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/soc/samsung/samsung,exynos-sysreg.yaml b/Documentation/devicetree/bindings/soc/samsung/samsung,exynos-sysreg.yaml
+index fcdb9ffd2..e0a58369b 100644
+--- a/Documentation/devicetree/bindings/soc/samsung/samsung,exynos-sysreg.yaml
++++ b/Documentation/devicetree/bindings/soc/samsung/samsung,exynos-sysreg.yaml
+@@ -31,6 +31,7 @@ properties:
+               - samsung,exynos5-sysreg
+               - samsung,exynos7870-cam0-sysreg
+               - samsung,exynos7870-disp-sysreg
++              - samsung,exynos8895-dpu-sysreg
+               - samsung,exynos8895-fsys0-sysreg
+               - samsung,exynos8895-fsys1-sysreg
+               - samsung,exynos8895-peric0-sysreg

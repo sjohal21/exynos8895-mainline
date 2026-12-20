@@ -1,0 +1,45 @@
+From 138d102057274e2d5fa626d5f32fd6a82761ffce Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sat, 5 Dec 2026 20:50:32 +0000
+Subject: [PATCH 139/163] scsi: ufs: exynos: redo the Exynos8895 system init on
+ system resume
+
+System SLEEP powers FSYS0 off: the FMP/SMU secure config, PMU UFS option,
+TCXO reference clock select, ACG and IO-coherency settings made at probe are
+lost. Samsung's driver reruns its system init on every resume.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/ufs/host/ufs-exynos.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
+index bb2bf67a6..e901773b5 100644
+--- a/drivers/ufs/host/ufs-exynos.c
++++ b/drivers/ufs/host/ufs-exynos.c
+@@ -1834,6 +1834,8 @@ static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
+ 	return 0;
+ }
+ 
++static int exynos8895_ufs_drv_init(struct exynos_ufs *ufs);
++
+ static int exynos_ufs_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
+ {
+ 	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
+@@ -1841,6 +1843,16 @@ static int exynos_ufs_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
+ 	if (!ufshcd_is_link_active(hba))
+ 		phy_power_on(ufs->phy);
+ 
++	/*
++	 * Exynos8895: system SLEEP powers the FSYS0 block off, losing the set-up
++	 * done at probe (secure-world FMP/SMU config, PMU UFS option, TCXO
++	 * reference clock select, ACG, IO-coherency shareability in SYSREG).
++	 * Samsung's driver redoes its whole system init on every resume.
++	 */
++	if (pm_op == UFS_SYSTEM_PM && ufs->drv_data->drv_init &&
++	    ufs->drv_data->drv_init == exynos8895_ufs_drv_init)
++		ufs->drv_data->drv_init(ufs);
++
+ 	exynos_ufs_config_smu(ufs);
+ 	exynos_ufs_fmp_resume(hba);
+ 	return 0;

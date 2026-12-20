@@ -1,0 +1,222 @@
+From 349f7070c76d1b21edfb9e4c646b98f94df8224f Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 15:00:26 +0000
+Subject: [PATCH 158/163] firmware: samsung: acpm: tell the Exynos8895 APM
+ about suspend-to-RAM
+
+Samsung's devfreq drivers tell the DVFS plugin of the APM, per domain,
+whether the AP runs or is going to sleep, and give it a table of minimum INT
+rates per MIF rate at boot. Do both here: the table at probe, the AP state
+around suspend-to-RAM (not suspend-to-idle).
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/firmware/samsung/exynos-acpm-dvfs.c | 63 +++++++++++++++++++++
+ drivers/firmware/samsung/exynos-acpm-dvfs.h |  4 ++
+ drivers/firmware/samsung/exynos-acpm.c      | 40 ++++++++++++-
+ 3 files changed, 106 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/firmware/samsung/exynos-acpm-dvfs.c b/drivers/firmware/samsung/exynos-acpm-dvfs.c
+index 7266312ef..19f3f0dfb 100644
+--- a/drivers/firmware/samsung/exynos-acpm-dvfs.c
++++ b/drivers/firmware/samsung/exynos-acpm-dvfs.c
+@@ -20,6 +20,9 @@
+ 
+ #define ACPM_DVFS_FREQ_REQ		0
+ #define ACPM_DVFS_FREQ_GET		1
++/* Samsung devfreq: set up the DVFS plugin */
++#define ACPM_DVFS_DATA_INIT		5
++#define ACPM_DVFS_RELEASE		2
+ 
+ static void acpm_dvfs_init_set_rate_cmd(u32 cmd[4], unsigned int clk_id,
+ 					unsigned long rate)
+@@ -66,3 +69,63 @@ unsigned long acpm_dvfs_get_rate(struct acpm_handle *handle,
+ 
+ 	return xfer.rxd[1] * HZ_PER_KHZ;
+ }
++
++/* Samsung's devfreq drivers use a channel of their own, one domain each */
++#define ACPM_DEVFREQ_CHAN		1
++#define ACPM_DEVFREQ_DOMAINS		5	/* MIF, INT, DISP, CAM, INTCAM */
++
++static int acpm_dvfs_data_init(struct acpm_handle *handle, u32 id, u32 val,
++			       u32 arg, bool response)
++{
++	struct acpm_xfer xfer = {0};
++	u32 cmd[4];
++
++	cmd[0] = FIELD_PREP(ACPM_DVFS_ID, id);
++	cmd[1] = val;
++	cmd[2] = FIELD_PREP(ACPM_DVFS_REQ_TYPE, ACPM_DVFS_DATA_INIT);
++	cmd[3] = arg;
++	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), ACPM_DEVFREQ_CHAN, response);
++
++	return acpm_do_xfer(handle, &xfer);
++}
++
++/*
++ * Tell the DVFS plugin whether the AP runs or goes to sleep, as Samsung's
++ * devfreq drivers do around suspend-to-RAM.
++ */
++int acpm_dvfs_set_ap_state(struct acpm_handle *handle, bool running)
++{
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < ACPM_DEVFREQ_DOMAINS; i++) {
++		ret = acpm_dvfs_data_init(handle, i, running, ACPM_DVFS_RELEASE,
++					  true);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++/* The plugin's table of minimum INT rates per MIF rate, from the vendor kernel. */
++int acpm_dvfs_sleep_init(struct acpm_handle *handle)
++{
++	static const u32 mif_int_khz[][2] = {
++		{ 1794000, 400000 }, { 1540000, 267000 }, { 1352000, 267000 },
++		{ 1014000, 107000 }, {  845000, 107000 }, {  676000, 107000 },
++		{  546000, 107000 }, {  421000, 107000 }, {  286000, 107000 },
++		{ 1794000, 1 },		/* end of the table */
++	};
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(mif_int_khz); i++) {
++		ret = acpm_dvfs_data_init(handle, i, mif_int_khz[i][0],
++					  mif_int_khz[i][1], false);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
+diff --git a/drivers/firmware/samsung/exynos-acpm-dvfs.h b/drivers/firmware/samsung/exynos-acpm-dvfs.h
+index b37b15426..67d25d0c3 100644
+--- a/drivers/firmware/samsung/exynos-acpm-dvfs.h
++++ b/drivers/firmware/samsung/exynos-acpm-dvfs.h
+@@ -18,4 +18,8 @@ unsigned long acpm_dvfs_get_rate(struct acpm_handle *handle,
+ 				 unsigned int acpm_chan_id,
+ 				 unsigned int clk_id);
+ 
++int acpm_dvfs_sleep_init(struct acpm_handle *handle);
++
++int acpm_dvfs_set_ap_state(struct acpm_handle *handle, bool running);
++
+ #endif /* __EXYNOS_ACPM_DVFS_H__ */
+diff --git a/drivers/firmware/samsung/exynos-acpm.c b/drivers/firmware/samsung/exynos-acpm.c
+index 674d9ce5c..0e35c03fc 100644
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -20,17 +20,19 @@
+ #include <linux/ktime.h>
+ #include <linux/mailbox/exynos-message.h>
+ #include <linux/mailbox_client.h>
++#include <linux/math.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+-#include <linux/math.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
+ #include <linux/reboot.h>
+ #include <linux/regmap.h>
+ #include <linux/slab.h>
++#include <linux/suspend.h>
+ #include <linux/types.h>
+ 
+ #include "exynos-acpm.h"
+@@ -213,6 +215,7 @@ struct acpm_chan {
+  * @num_chans:	number of channels available for this controller.
+  * @pmu:	PMU regmap, to power down the APM on restart.
+  * @ctrl_chan_id: channel for framework commands (plugins, stop).
++ * @notify_sleep: tell the DVFS plugin about suspend-to-RAM.
+  */
+ struct acpm_info {
+ 	struct acpm_shmem __iomem *shmem;
+@@ -224,6 +227,7 @@ struct acpm_info {
+ 	u32 num_chans;
+ 	struct regmap *pmu;
+ 	unsigned int ctrl_chan_id;
++	bool notify_sleep;
+ };
+ 
+ /**
+@@ -234,12 +238,14 @@ struct acpm_info {
+  *			to manage them.
+  * @stop_on_restart:	the APM has to be stopped and powered down before a
+  *			system reset, the reset may hang otherwise.
++ * @notify_sleep:	the DVFS plugin has to know when the AP is in suspend-to-RAM.
+  */
+ struct acpm_match_data {
+ 	loff_t initdata_base;
+ 	const char *acpm_clk_dev_name;
+ 	int plugin_chan_id;
+ 	bool stop_on_restart;
++	bool notify_sleep;
+ };
+ 
+ #define client_to_acpm_chan(c) container_of(c, struct acpm_chan, cl)
+@@ -980,6 +986,14 @@ static int acpm_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, acpm);
+ 
++	acpm->notify_sleep = match_data->notify_sleep;
++	if (acpm->notify_sleep) {
++		ret = acpm_dvfs_sleep_init(&acpm->handle);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "Failed to set up the DVFS plugin\n");
++	}
++
+ 	acpm_clk_pdev = platform_device_register_data(dev,
+ 						match_data->acpm_clk_dev_name,
+ 						PLATFORM_DEVID_NONE, NULL, 0);
+@@ -1125,6 +1139,7 @@ static const struct acpm_match_data acpm_exynos8895 = {
+ 	.acpm_clk_dev_name = "exynos8895-acpm-clk",
+ 	.plugin_chan_id = 4,
+ 	.stop_on_restart = true,
++	.notify_sleep = true,
+ };
+ 
+ static const struct of_device_id acpm_match[] = {
+@@ -1140,10 +1155,33 @@ static const struct of_device_id acpm_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, acpm_match);
+ 
++static int acpm_suspend(struct device *dev)
++{
++	struct acpm_info *acpm = dev_get_drvdata(dev);
++
++	if (!acpm->notify_sleep || pm_suspend_target_state != PM_SUSPEND_MEM)
++		return 0;
++
++	return acpm_dvfs_set_ap_state(&acpm->handle, false);
++}
++
++static int acpm_resume(struct device *dev)
++{
++	struct acpm_info *acpm = dev_get_drvdata(dev);
++
++	if (!acpm->notify_sleep || pm_suspend_target_state != PM_SUSPEND_MEM)
++		return 0;
++
++	return acpm_dvfs_set_ap_state(&acpm->handle, true);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(acpm_pm_ops, acpm_suspend, acpm_resume);
++
+ static struct platform_driver acpm_driver = {
+ 	.probe	= acpm_probe,
+ 	.driver	= {
+ 		.name = "exynos-acpm-protocol",
++		.pm = pm_sleep_ptr(&acpm_pm_ops),
+ 		.of_match_table	= acpm_match,
+ 	},
+ };

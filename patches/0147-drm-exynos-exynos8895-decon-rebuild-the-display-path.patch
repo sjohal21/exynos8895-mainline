@@ -1,0 +1,219 @@
+From f525442b289fb012ae07e19d3abe2b9f585abd5b Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sat, 5 Dec 2026 23:32:11 +0000
+Subject: [PATCH 147/163] drm/exynos: exynos8895-decon: rebuild the display
+ path after system SLEEP
+
+The driver takes over the bootloader's display set-up and had no power-up
+sequence. System SLEEP powers the display domains off: DECON-F, its DSC
+engines, the DPP/IDMA channel and the DSI host come back at reset values
+(measured: 106 registers), so after resume no frame reaches the panel
+(vblank wait timed out). Save the bootloader's values at probe and, when
+the DSI PLL is found unlocked at CRTC enable, rebuild the path in the vendor
+order: DPP/IDMA, DSI host (D-PHY and software reset, escape clock, D-PHY
+timing, PLL lock, lanes, escape/word clocks, D-PHY release, link config,
+HS clock), DSC and DECON configuration, shadow update; then the panel,
+which stayed powered and asleep, is woken as usual.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/gpu/drm/exynos/exynos8895_drm_decon.c | 158 ++++++++++++++++++
+ 1 file changed, 158 insertions(+)
+
+diff --git a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+index cc4240f89..abbd731e6 100644
+--- a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+@@ -95,6 +95,46 @@
+ #define DECON_IRQS			3
+ #define DECON_GAMMA_SIZE		256
+ 
++/*
++ * Cold start. System SLEEP powers the display domains off: DECON-F, its DSC
++ * engines, the DPP/IDMA channel and the DSI host come back at their reset
++ * values (the CMU and SYSREG are restored by the power-domain sequences, the
++ * panel stays powered, asleep). The registers below are the ones that differ
++ * after a SLEEP from what the bootloader set up (measured with the display
++ * running); they are saved at probe and rebuilt in the vendor driver's order
++ * (dsim_reg_ready/dsim_reg_start, decon_reg_init) when the DSI PLL is found
++ * unlocked at CRTC enable.
++ */
++#define DSIM_SWRST			0x0004
++#define DSIM_SWRST_RESET		BIT(0)
++#define DSIM_DPHY_RST			BIT(16)
++#define DSIM_LINK_STATUS3		0x0014
++#define DSIM_PLL_STABLE			BIT(0)
++#define DSIM_CLK_CTRL			0x0020
++#define DSIM_CLK_ESC			(BIT(16) | GENMASK(7, 0))	/* ESCCLK_EN, prescaler */
++#define DSIM_CLK_LANE_ESC		GENMASK(12, 8)
++#define DSIM_CLK_WORDCLK_EN		BIT(17)
++#define DSIM_CONFIG			0x004c
++#define DSIM_CONFIG_LANES_EN		GENMASK(4, 0)
++#define DSIM_INTSRC			0x0050
++#define DSIM_INTSRC_PLL_STABLE		BIT(31)
++#define DSIM_PLLCTRL			0x00a0
++#define DSIM_PLLCTRL_PLL_EN		BIT(23)
++#define DSIM_SAVE_WORDS			(0x100 / 4)
++#define DSC_SAVE_WORDS			(0x100 / 4)
++
++static const u16 decon_cfg_regs[] = {
++	0x0000, 0x0010, 0x0030, 0x0040, 0x0044, 0x0070, 0x00f0,	/* LPMUX .. CLOCK_CONTROL_0 */
++	0x0100, 0x0104, 0x0108,					/* splitter */
++	0x0120, 0x0124, 0x0128, 0x012c, 0x0130,			/* frame FIFOs */
++	0x01a0, 0x01a4,						/* formatter */
++	0x0200, 0x0204, 0x0214, 0x0230,				/* blender, data path */
++	0x0468, 0x0470, 0x0474,
++	0x10f0, 0x10fc, 0x1100, 0x110c, 0x1214,			/* window 5 */
++};
++static const u16 dpp_cfg_regs[] = { 0x0004, 0x0018, 0x0a54, 0x0b18 };
++static const u16 idma_cfg_regs[] = { 0x0004, 0x000c, 0x0058, 0x080c, 0x0810, 0x0818, 0x0840 };
++
+ struct decon8895_context {
+ 	struct device *dev;
+ 	struct drm_device *drm;
+@@ -109,6 +149,14 @@ struct decon8895_context {
+ 	struct drm_connector connector;
+ 	int irqs[DECON_IRQS];
+ 	struct backlight_device *bl;
++	/* state the bootloader set up, saved at probe for a cold start after system SLEEP */
++	void __iomem *dpp;
++	u32 dsim_save[DSIM_SAVE_WORDS];
++	u32 decon_save[ARRAY_SIZE(decon_cfg_regs)];
++	u32 dsc_save[2][DSC_SAVE_WORDS];
++	u32 dpp_save[ARRAY_SIZE(dpp_cfg_regs)];
++	u32 idma_save[ARRAY_SIZE(idma_cfg_regs)];
++	unsigned int cold_starts;
+ 	/* serialises panel commands and panel_on */
+ 	struct mutex panel_lock;
+ 	bool panel_on;
+@@ -216,6 +264,111 @@ static int decon8895_panel_set_brightness(struct decon8895_context *ctx,
+ 	return ret;
+ }
+ 
++static void decon8895_save_boot_state(struct decon8895_context *ctx)
++{
++	int i, j;
++
++	for (i = 0; i < DSIM_SAVE_WORDS; i++)
++		ctx->dsim_save[i] = readl(ctx->dsim + 4 * i);
++	for (i = 0; i < ARRAY_SIZE(decon_cfg_regs); i++)
++		ctx->decon_save[i] = readl(ctx->regs + decon_cfg_regs[i]);
++	for (j = 0; j < 2; j++)
++		for (i = 0; i < DSC_SAVE_WORDS; i++)
++			ctx->dsc_save[j][i] = readl(ctx->regs + 0x4000 + 0x1000 * j + 4 * i);
++	for (i = 0; i < ARRAY_SIZE(idma_cfg_regs); i++)
++		ctx->idma_save[i] = readl(ctx->idma + idma_cfg_regs[i]);
++	if (ctx->dpp)
++		for (i = 0; i < ARRAY_SIZE(dpp_cfg_regs); i++)
++			ctx->dpp_save[i] = readl(ctx->dpp + dpp_cfg_regs[i]);
++}
++
++#define dsim_saved(ctx, off)	((ctx)->dsim_save[(off) / 4])
++
++static void decon8895_dsim_rmw(struct decon8895_context *ctx, u32 off, u32 mask, u32 val)
++{
++	writel((readl(ctx->dsim + off) & ~mask) | (val & mask), ctx->dsim + off);
++}
++
++static int decon8895_dsim_cold_start(struct decon8895_context *ctx)
++{
++	u32 val;
++	int ret, off;
++
++	/* D-PHY reset (active low), then a DSIM software reset */
++	decon8895_dsim_rmw(ctx, DSIM_SWRST, DSIM_DPHY_RST, 0);
++	writel(readl(ctx->dsim + DSIM_SWRST) | DSIM_SWRST_RESET, ctx->dsim + DSIM_SWRST);
++	ret = readl_poll_timeout_atomic(ctx->dsim + DSIM_SWRST, val,
++					!(val & DSIM_SWRST_RESET), 10, 10000);
++	if (ret)
++		return ret;
++
++	/* escape clock, D-PHY timing and the PLL (PMS without the enable bit) */
++	decon8895_dsim_rmw(ctx, DSIM_CLK_CTRL, DSIM_CLK_ESC, dsim_saved(ctx, DSIM_CLK_CTRL));
++	for (off = 0xa4; off <= 0xd8; off += 4)
++		writel(dsim_saved(ctx, off), ctx->dsim + off);
++	writel(dsim_saved(ctx, DSIM_PLLCTRL) & ~DSIM_PLLCTRL_PLL_EN, ctx->dsim + DSIM_PLLCTRL);
++	writel(DSIM_INTSRC_PLL_STABLE, ctx->dsim + DSIM_INTSRC);
++	writel(dsim_saved(ctx, DSIM_PLLCTRL) | DSIM_PLLCTRL_PLL_EN, ctx->dsim + DSIM_PLLCTRL);
++	ret = readl_poll_timeout_atomic(ctx->dsim + DSIM_LINK_STATUS3, val,
++					val & DSIM_PLL_STABLE, 10, 20000);
++	if (ret)
++		return ret;
++
++	/* lanes, then their escape clocks and the word clock; release the D-PHY */
++	decon8895_dsim_rmw(ctx, DSIM_CONFIG, DSIM_CONFIG_LANES_EN, dsim_saved(ctx, DSIM_CONFIG));
++	udelay(700);
++	decon8895_dsim_rmw(ctx, DSIM_CLK_CTRL, DSIM_CLK_LANE_ESC | DSIM_CLK_WORDCLK_EN,
++			   dsim_saved(ctx, DSIM_CLK_CTRL));
++	decon8895_dsim_rmw(ctx, DSIM_SWRST, DSIM_DPHY_RST, DSIM_DPHY_RST);
++
++	/* link configuration (dsim_reg_set_config), interrupt mask, shadow control */
++	for (off = 0x24; off <= 0x48; off += 4)
++		writel(dsim_saved(ctx, off), ctx->dsim + off);
++	writel(dsim_saved(ctx, DSIM_CONFIG), ctx->dsim + DSIM_CONFIG);
++	writel(dsim_saved(ctx, 0x54), ctx->dsim + 0x54);
++	writel(dsim_saved(ctx, 0x64), ctx->dsim + 0x64);
++	for (off = 0x6c; off <= 0x90; off += 4)
++		if (off != 0x8c)	/* CMD_STATUS is read-only */
++			writel(dsim_saved(ctx, off), ctx->dsim + off);
++
++	/* HS clock request and the clock lane as the bootloader left them */
++	writel(dsim_saved(ctx, DSIM_CLK_CTRL), ctx->dsim + DSIM_CLK_CTRL);
++	return 0;
++}
++
++/* rebuild the display path after its power domains were off (system SLEEP) */
++static void decon8895_cold_start(struct decon8895_context *ctx)
++{
++	int i, j, ret;
++
++	if (readl(ctx->dsim + DSIM_LINK_STATUS3) & DSIM_PLL_STABLE)
++		return;
++
++	if (ctx->dpp)
++		for (i = 0; i < ARRAY_SIZE(dpp_cfg_regs); i++)
++			writel(ctx->dpp_save[i], ctx->dpp + dpp_cfg_regs[i]);
++	for (i = 0; i < ARRAY_SIZE(idma_cfg_regs); i++)
++		writel(ctx->idma_save[i], ctx->idma + idma_cfg_regs[i]);
++
++	ret = decon8895_dsim_cold_start(ctx);
++	if (ret)
++		dev_err(ctx->dev, "DSI host cold start failed: %d\n", ret);
++
++	for (j = 0; j < 2; j++)
++		for (i = 0; i < DSC_SAVE_WORDS; i++)
++			writel(ctx->dsc_save[j][i], ctx->regs + 0x4000 + 0x1000 * j + 4 * i);
++	for (i = 0; i < ARRAY_SIZE(decon_cfg_regs); i++)
++		writel(ctx->decon_save[i], ctx->regs + decon_cfg_regs[i]);
++	decon8895_request_update(ctx);
++
++	/* the panel was left asleep: panel_on sends sleep-out and display-on */
++	mutex_lock(&ctx->panel_lock);
++	ctx->panel_on = false;
++	mutex_unlock(&ctx->panel_lock);
++	ctx->cold_starts++;
++	dev_info(ctx->dev, "display path rebuilt after power-down (%u)\n", ctx->cold_starts);
++}
++
+ static void decon8895_panel_on(struct decon8895_context *ctx)
+ {
+ 	int ret = 0;
+@@ -281,6 +434,7 @@ static const struct backlight_ops decon8895_bl_ops = {
+ 
+ static void decon8895_atomic_enable(struct exynos_drm_crtc *crtc)
+ {
++	decon8895_cold_start(crtc->ctx);
+ 	decon8895_panel_on(crtc->ctx);
+ }
+ 
+@@ -536,6 +690,10 @@ static int decon8895_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, -ENODEV,
+ 				     "display not set up by the bootloader\n");
+ 
++	/* DPP G0, the channel behind the bootloader's window (not in the DT node) */
++	ctx->dpp = devm_ioremap(dev, 0x12851000, 0x1000);
++	decon8895_save_boot_state(ctx);
++
+ 	bg = readl(ctx->regs + DECON_BLENDER_BG_IMAGE_SIZE_0);
+ 	ctx->width = bg & 0x3fff;
+ 	ctx->height = (bg >> 16) & 0x3fff;

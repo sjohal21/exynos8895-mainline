@@ -53,7 +53,7 @@
 CONFIG_ARCH_EXYNOS=y
 CONFIG_LOCALVERSION="-exynos8895"
 # CONFIG_LOCALVERSION_AUTO is not set
-CONFIG_CMDLINE="console=tty0 loglevel=4 panic=10 pstore.compress=none clk_ignore_unused pd_ignore_unused"
+CONFIG_CMDLINE="console=tty0 loglevel=4 panic=10 pstore.compress=none clk_ignore_unused pd_ignore_unused mem_sleep_default=s2idle"
 CONFIG_CMDLINE_FORCE=y
 CONFIG_BLK_DEV_INITRD=y
 CONFIG_INITRAMFS_COMPRESSION_GZIP=y
@@ -187,3 +187,6 @@ CONFIG_ZRAM_BACKEND_ZSTD=y
 CONFIG_ARM_EXYNOS_BUS_DEVFREQ=y
 CONFIG_INTERCONNECT_SAMSUNG=y
 CONFIG_INTERCONNECT_EXYNOS=y
+
+# suspend-to-RAM (offered in /sys/power/mem_sleep; s2idle stays the default, see CONFIG_CMDLINE)
+CONFIG_EXYNOS8895_SLEEP=y

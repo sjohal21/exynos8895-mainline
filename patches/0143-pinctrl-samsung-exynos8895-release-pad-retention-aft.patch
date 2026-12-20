@@ -1,0 +1,73 @@
+From f651f87e771e5757c1ea3440808766c31b195494 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sat, 5 Dec 2026 22:06:26 +0000
+Subject: [PATCH 143/163] pinctrl: samsung: exynos8895: release pad retention
+ after every controller has resumed
+
+The retention data was attached to the alive controller only, so resuming it
+released the TOP/SPI/... pads while PERIC0 and the others still held their
+reset values: the pins glitched to their reset state, e.g. the codec reset
+(gpe7-0), rebooting the CS47L93, which then stormed its BOOT_DONE interrupt.
+Share the refcounted retention data with the FSYS0/FSYS1/BUSC/PERIC0/PERIC1
+controllers, as the Exynos5433 does.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/pinctrl/samsung/pinctrl-exynos-arm64.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c b/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c
+index e672d2140..d407b8329 100644
+--- a/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c
++++ b/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c
+@@ -1845,6 +1845,10 @@ static const struct samsung_pin_bank_data exynos8895_pin_banks7[] __initconst =
+  * PMU pad retention of the Exynos8895 (released on resume from system sleep),
+  * from Samsung's PMUCAL exit sequence for the SLEEP mode. Also gives the alive
+  * controller the PMU regmap for the external interrupt wake-up mask.
++ * Shared (refcounted) by every controller whose pads it covers, so it is only
++ * released once the last of them has restored its registers: released earlier,
++ * the pins briefly fall back to their reset state (e.g. the codec reset line,
++ * which then reboots the codec).
+  */
+ static const u32 exynos8895_retention_regs[] = {
+ 	0x3008,		/* PAD_RETENTION_LPDDR4_OPTION */
+@@ -1887,6 +1891,7 @@ static const struct samsung_pin_ctrl exynos8895_pin_ctrl[] __initconst = {
+ 		.eint_gpio_init = exynos_eint_gpio_init,
+ 	}, {
+ 		/* pin-controller instance 3 FSYS0 data */
++		.retention_data	= &exynos8895_retention_data,
+ 		.pin_banks	= exynos8895_pin_banks3,
+ 		.nr_banks	= ARRAY_SIZE(exynos8895_pin_banks3),
+ 		.eint_gpio_init = exynos_eint_gpio_init,
+@@ -1894,6 +1899,7 @@ static const struct samsung_pin_ctrl exynos8895_pin_ctrl[] __initconst = {
+ 		.resume		= exynos_pinctrl_resume,
+ 	}, {
+ 		/* pin-controller instance 4 FSYS1 data */
++		.retention_data	= &exynos8895_retention_data,
+ 		.pin_banks	= exynos8895_pin_banks4,
+ 		.nr_banks	= ARRAY_SIZE(exynos8895_pin_banks4),
+ 		.eint_gpio_init = exynos_eint_gpio_init,
+@@ -1901,6 +1907,7 @@ static const struct samsung_pin_ctrl exynos8895_pin_ctrl[] __initconst = {
+ 		.resume		= exynos_pinctrl_resume,
+ 	}, {
+ 		/* pin-controller instance 5 BUSC data */
++		.retention_data	= &exynos8895_retention_data,
+ 		.pin_banks	= exynos8895_pin_banks5,
+ 		.nr_banks	= ARRAY_SIZE(exynos8895_pin_banks5),
+ 		.eint_gpio_init = exynos_eint_gpio_init,
+@@ -1908,6 +1915,7 @@ static const struct samsung_pin_ctrl exynos8895_pin_ctrl[] __initconst = {
+ 		.resume		= exynos_pinctrl_resume,
+ 	}, {
+ 		/* pin-controller instance 6 PERIC0 data */
++		.retention_data	= &exynos8895_retention_data,
+ 		.pin_banks	= exynos8895_pin_banks6,
+ 		.nr_banks	= ARRAY_SIZE(exynos8895_pin_banks6),
+ 		.eint_gpio_init = exynos_eint_gpio_init,
+@@ -1915,6 +1923,7 @@ static const struct samsung_pin_ctrl exynos8895_pin_ctrl[] __initconst = {
+ 		.resume		= exynos_pinctrl_resume,
+ 	}, {
+ 		/* pin-controller instance 7 PERIC1 data */
++		.retention_data	= &exynos8895_retention_data,
+ 		.pin_banks	= exynos8895_pin_banks7,
+ 		.nr_banks	= ARRAY_SIZE(exynos8895_pin_banks7),
+ 		.eint_gpio_init = exynos_eint_gpio_init,

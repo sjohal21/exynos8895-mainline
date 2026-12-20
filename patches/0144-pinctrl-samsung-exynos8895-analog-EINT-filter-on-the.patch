@@ -1,0 +1,118 @@
+From 0054cb64f9174a89d0d1e267f1eb9d023d370338 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sat, 5 Dec 2026 22:43:46 +0000
+Subject: [PATCH 144/163] pinctrl: samsung: exynos8895: analog EINT filter on
+ the wake-up banks in suspend
+
+In system SLEEP the clocks are stopped and only the analog delay filter
+latches an edge on a wake-up EINT: with the filter off (as left by the
+generic exynos_pinctrl_suspend) the keys, edge triggered, can't wake the
+SoC; level lines like the PMIC's still do. Samsung keeps FLTCON at 0x80
+(enabled, analog) on every alive pin. Give the 8895 alive banks their
+filter offsets and enable the analog filter at suspend, as gs101 does.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../pinctrl/samsung/pinctrl-exynos-arm64.c    | 13 +++++-----
+ drivers/pinctrl/samsung/pinctrl-exynos.c      | 26 +++++++++++++++++++
+ drivers/pinctrl/samsung/pinctrl-exynos.h      | 12 +++++++++
+ 3 files changed, 45 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c b/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c
+index d407b8329..199c8e49e 100644
+--- a/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c
++++ b/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c
+@@ -1776,11 +1776,12 @@ const struct samsung_pinctrl_of_match_data exynos8890_of_data __initconst = {
+ 
+ /* pin banks of exynos8895 pin-controller 0 (ALIVE) */
+ static const struct samsung_pin_bank_data exynos8895_pin_banks0[] __initconst = {
+-	EXYNOS_PIN_BANK_EINTW(8, 0x020, "gpa0", 0x00),
+-	EXYNOS_PIN_BANK_EINTW(8, 0x040, "gpa1", 0x04),
+-	EXYNOS_PIN_BANK_EINTW(8, 0x060, "gpa2", 0x08),
+-	EXYNOS_PIN_BANK_EINTW(8, 0x080, "gpa3", 0x0c),
+-	EXYNOS_PIN_BANK_EINTW(7, 0x0a0, "gpa4", 0x24),
++	/* EINT filter control: 8 bytes per bank from 0x800, as Samsung's driver */
++	EXYNOS8895_PIN_BANK_EINTW(8, 0x020, "gpa0", 0x00, 0x00),
++	EXYNOS8895_PIN_BANK_EINTW(8, 0x040, "gpa1", 0x04, 0x08),
++	EXYNOS8895_PIN_BANK_EINTW(8, 0x060, "gpa2", 0x08, 0x10),
++	EXYNOS8895_PIN_BANK_EINTW(8, 0x080, "gpa3", 0x0c, 0x18),
++	EXYNOS8895_PIN_BANK_EINTW(7, 0x0a0, "gpa4", 0x24, 0x20),
+ };
+ 
+ /* pin banks of exynos8895 pin-controller 1 (ABOX) */
+@@ -1877,7 +1878,7 @@ static const struct samsung_pin_ctrl exynos8895_pin_ctrl[] __initconst = {
+ 		.nr_banks	= ARRAY_SIZE(exynos8895_pin_banks0),
+ 		.eint_gpio_init = exynos_eint_gpio_init,
+ 		.eint_wkup_init = exynos_eint_wkup_init,
+-		.suspend	= exynos_pinctrl_suspend,
++		.suspend	= exynos8895_pinctrl_suspend,
+ 		.resume		= exynos_pinctrl_resume,
+ 		.retention_data	= &exynos8895_retention_data,
+ 	}, {
+diff --git a/drivers/pinctrl/samsung/pinctrl-exynos.c b/drivers/pinctrl/samsung/pinctrl-exynos.c
+index 8d0fbc252..4c38c93a0 100644
+--- a/drivers/pinctrl/samsung/pinctrl-exynos.c
++++ b/drivers/pinctrl/samsung/pinctrl-exynos.c
+@@ -922,6 +922,32 @@ void exynos_pinctrl_suspend(struct samsung_pin_bank *bank)
+ 	}
+ }
+ 
++/*
++ * Exynos8895: the wake-up EINTs only latch edges in system SLEEP (clocks
++ * stopped) through the analog delay filter; Samsung keeps it enabled on every
++ * alive pin (FLTCON 0x80). Without it the keys (edge triggered) can't wake the
++ * SoC, only level lines such as the PMIC's can.
++ */
++void exynos8895_pinctrl_suspend(struct samsung_pin_bank *bank)
++{
++	void __iomem *reg;
++	unsigned int n;
++
++	exynos_pinctrl_suspend(bank);
++	/* GPA2..GPA4 are muxed wake-up banks (one parent interrupt) */
++	if ((bank->eint_type != EINT_TYPE_WKUP &&
++	     bank->eint_type != EINT_TYPE_WKUP_MUX) || bank->eint_offset > 0x0c)
++		return;
++
++	/* GPA0..GPA3: one byte per pin, two words per bank, as Samsung's driver */
++	reg = bank->drvdata->virt_base + EXYNOS_GPIO_EFLTCON_OFFSET +
++	      2 * bank->eint_offset;
++	for (n = 0; n < bank->nr_pins; n += 4)
++		exynos_eint_update_flt_reg(reg + n, min(bank->nr_pins - n, 4U),
++					   EXYNOS_FLTCON_EN | EXYNOS_FLTCON_ANALOG);
++	pr_info_once("exynos8895-pinctrl: analog EINT filter on the wake-up banks\n");
++}
++
+ void gs101_pinctrl_suspend(struct samsung_pin_bank *bank)
+ {
+ 	struct exynos_eint_gpio_save *save = bank->soc_priv;
+diff --git a/drivers/pinctrl/samsung/pinctrl-exynos.h b/drivers/pinctrl/samsung/pinctrl-exynos.h
+index c9c38f898..3d4322e64 100644
+--- a/drivers/pinctrl/samsung/pinctrl-exynos.h
++++ b/drivers/pinctrl/samsung/pinctrl-exynos.h
+@@ -214,6 +214,17 @@
+ 		.name			= id				\
+ 	}
+ 
++#define EXYNOS8895_PIN_BANK_EINTW(pins, reg, id, offs, fltcon_offs)	\
++	{							\
++		.type			= &bank_type_alive,	\
++		.pctl_offset		= reg,			\
++		.nr_pins		= pins,			\
++		.eint_type		= EINT_TYPE_WKUP,	\
++		.eint_offset		= offs,			\
++		.eint_fltcon_offset	= fltcon_offs,		\
++		.name			= id			\
++	}
++
+ #define GS101_PIN_BANK_EINTG(pins, reg, id, offs, fltcon_offs) \
+ 	{							\
+ 		.type			= &exynos850_bank_type_off,	\
+@@ -275,6 +286,7 @@ void exynosautov920_pinctrl_suspend(struct samsung_pin_bank *bank);
+ void exynos_pinctrl_suspend(struct samsung_pin_bank *bank);
+ void exynos_pinctrl_resume(struct samsung_pin_bank *bank);
+ void gs101_pinctrl_suspend(struct samsung_pin_bank *bank);
++void exynos8895_pinctrl_suspend(struct samsung_pin_bank *bank);
+ void gs101_pinctrl_resume(struct samsung_pin_bank *bank);
+ struct samsung_retention_ctrl *
+ exynos_retention_init(struct samsung_pinctrl_drv_data *drvdata,

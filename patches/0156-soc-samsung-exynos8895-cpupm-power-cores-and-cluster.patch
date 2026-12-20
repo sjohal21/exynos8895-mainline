@@ -1,0 +1,175 @@
+From 03320efed0f870a5a168f73857b1f9581a3d68ae Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 14:21:16 +0000
+Subject: [PATCH 156/163] soc: samsung: exynos8895-cpupm: power cores and
+ clusters down for CPU hotplug
+
+The firmware's PSCI CPU_OFF only powers a core off when its PMU
+configuration says so, and CPU_ON then powers it on again. With the
+configuration left on, an offlined core never came back ("failed to come
+online"), which also breaks suspend-to-RAM (all secondary CPUs go offline).
+As the vendor kernel's CPU_DYING/CPU_STARTING callbacks, clear it on the
+dying core and set it on the starting one, and run Samsung's cluster_off
+sequence for the last core of a cluster and cluster_on for the first one:
+the SoC expects the big cluster off in system SLEEP. Idle never arms it.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/soc/samsung/exynos8895-cpupm.c | 100 ++++++++++++++++++++++++-
+ include/linux/cpuhotplug.h             |   1 +
+ 2 files changed, 100 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/soc/samsung/exynos8895-cpupm.c b/drivers/soc/samsung/exynos8895-cpupm.c
+index 29f381d9a..265693e1b 100644
+--- a/drivers/soc/samsung/exynos8895-cpupm.c
++++ b/drivers/soc/samsung/exynos8895-cpupm.c
+@@ -10,9 +10,23 @@
+  * Only cores are powered down: the PSCI state does not flush the L2, so the
+  * cluster power-down the bootloader leaves armed on one cluster would lose
+  * its dirty lines once all of its cores are off.
++ *
++ * CPU hotplug also has to arm the cluster: the vendor kernel's CPU_DYING
++ * callback for the last core of a cluster runs Samsung's cluster_off sequence
++ * (cluster power-down armed, its clocks stopped), CPU_STARTING for the first
++ * one runs cluster_on. System sleep takes all secondary cores offline and the
++ * SoC expects the big cluster off by then. (Idle never arms it: the cluster
++ * still has an online core.)
++ *
++ * CPU hotplug needs the same: the firmware's CPU_OFF only powers the core off
++ * if its configuration says so, and CPU_ON brings up a core that was really
++ * powered off. As the vendor kernel's CPU_DYING/CPU_STARTING callbacks do, a
++ * core going offline clears its configuration and a core coming up sets it.
+  */
+ 
+ #include <linux/cpu_pm.h>
++#include <linux/cpuhotplug.h>
++#include <linux/delay.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/module.h>
+@@ -20,6 +34,7 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <asm/cputype.h>
++#include <asm/smp_plat.h>
+ 
+ /* local power configuration of a core, index ((aff1 << 2) | aff0) */
+ #define PMU_CPU_CONFIGURATION(n)	(0x2000 + (n) * 0x80)
+@@ -32,7 +47,8 @@
+ #define DD_DA_INPUT(n)			((n) * 0x400)
+ #define DD_DA_INPUT_EN			BIT(0)
+ #define DD_BASE				0x16840000
+-#define DD_SIZE				0x1000
++#define DD_SIZE				0x2000	/* per-core 0..3, cluster (DD4) at 0x1000 */
++#define DD4_DA_INPUT			0x1000
+ #define NR_DD_CORES			4
+ 
+ static bool enable = true;
+@@ -81,6 +97,84 @@ static int exynos8895_cpu_pm_notify(struct notifier_block *nb,
+ 	return NOTIFY_OK;
+ }
+ 
++static bool cluster_pd = true;
++module_param(cluster_pd, bool, 0644);
++MODULE_PARM_DESC(cluster_pd, "power a cluster down when its last core goes offline");
++
++static void pmu_set(unsigned int off, u32 mask, u32 val)
++{
++	writel((readl(pmu_base + off) & ~mask) | val, pmu_base + off);
++}
++
++static void pmu_wait(unsigned int off, u32 mask)
++{
++	unsigned int t;
++
++	for (t = 0; t < 1000 && (readl(pmu_base + off) & mask) != mask; t++)
++		udelay(1);
++}
++
++/* Samsung's pmucal_cpu_exynos8895.h cluster0/1_on and _off */
++static void exynos8895_cluster_power(unsigned int c, bool on)
++{
++	if (c == 0) {
++		if (on) {
++			pmu_set(0x3c20, BIT(0), BIT(0));	/* CPU_QCH_EMBEDDED_CMU_CPUCL0_CONFIGURATION */
++			pmu_wait(0x3c24, BIT(0));
++			pmu_set(0x45c0, BIT(0), BIT(0));	/* CLKSTOP_CMU_EMBEDDED_CMU_CPUCL0_CONFIGURATION */
++			pmu_wait(0x45c4, BIT(0));
++			writel(DD_DA_INPUT_EN, dd_base + DD4_DA_INPUT);
++			pmu_set(PMU_CLUSTER_CPUSEQ_OPTION(0), PMU_CLUSTER_CPUSEQ_PWRDN, 0);
++		} else {
++			writel(0, dd_base + DD4_DA_INPUT);
++			pmu_set(0x1438, 0xf, 0);		/* EMBEDDED_CMU_CPUCL0_SYS_PWR_REG */
++			pmu_set(0x1384, BIT(0), BIT(0));	/* CPU_QCH_EMBEDDED_CMU_CPUCL0 */
++			pmu_set(0x13f8, 0x3, 0x3);		/* CLKSTOP_OPEN_CMU_EMBEDDED_CMU_CPUCL0 */
++			pmu_set(0x14b8, BIT(0), BIT(0));	/* CLKSTOP_CMU_EMBEDDED_CMU_CPUCL0 */
++			pmu_set(PMU_CLUSTER_CPUSEQ_OPTION(0), PMU_CLUSTER_CPUSEQ_PWRDN,
++				PMU_CLUSTER_CPUSEQ_PWRDN);
++		}
++	} else {
++		if (on) {
++			pmu_set(PMU_CLUSTER_CPUSEQ_OPTION(1), PMU_CLUSTER_CPUSEQ_PWRDN, 0);
++		} else {
++			pmu_set(0x143c, 0xf, 0);		/* EMBEDDED_CMU_CPUCL1_SYS_PWR_REG */
++			pmu_set(0x13fc, 0x3, 0x3);		/* CLKSTOP_OPEN_CMU_EMBEDDED_CMU_CPUCL1 */
++			pmu_set(PMU_CLUSTER_CPUSEQ_OPTION(1), PMU_CLUSTER_CPUSEQ_PWRDN,
++				PMU_CLUSTER_CPUSEQ_PWRDN);
++		}
++	}
++}
++
++/* no other online core in the physical cluster of @cpu */
++static bool exynos8895_cluster_alone(unsigned int cpu)
++{
++	u64 aff1 = MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1);
++	unsigned int o;
++
++	for_each_online_cpu(o)
++		if (o != cpu && MPIDR_AFFINITY_LEVEL(cpu_logical_map(o), 1) == aff1)
++			return false;
++	return true;
++}
++
++/* on the CPU itself, interrupts off; the CPU is not in the online mask */
++static int exynos8895_cpupm_starting(unsigned int cpu)
++{
++	if (READ_ONCE(cluster_pd) && exynos8895_cluster_alone(cpu))
++		exynos8895_cluster_power(MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1), true);
++	exynos8895_cpu_power(exynos8895_phycpu(), true);
++	return 0;
++}
++
++static int exynos8895_cpupm_dying(unsigned int cpu)
++{
++	exynos8895_cpu_power(exynos8895_phycpu(), false);
++	if (READ_ONCE(cluster_pd) && exynos8895_cluster_alone(cpu))
++		exynos8895_cluster_power(MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1), false);
++	return 0;
++}
++
+ static struct notifier_block exynos8895_cpu_pm_nb = {
+ 	.notifier_call = exynos8895_cpu_pm_notify,
+ 	/* last in, so the core config is the final step before PSCI */
+@@ -117,6 +211,10 @@ static int __init exynos8895_cpupm_init(void)
+ 		       pmu_base + PMU_CLUSTER_CPUSEQ_OPTION(c));
+ 	}
+ 
++	cpuhp_setup_state_nocalls(CPUHP_AP_EXYNOS8895_CPUPM_STARTING,
++				  "soc/exynos8895-cpupm:starting",
++				  exynos8895_cpupm_starting, exynos8895_cpupm_dying);
++
+ 	return cpu_pm_register_notifier(&exynos8895_cpu_pm_nb);
+ }
+ arch_initcall(exynos8895_cpupm_init);
+diff --git a/include/linux/cpuhotplug.h b/include/linux/cpuhotplug.h
+index 1b6dba159..be1d78d4a 100644
+--- a/include/linux/cpuhotplug.h
++++ b/include/linux/cpuhotplug.h
+@@ -159,6 +159,7 @@ enum cpuhp_state {
+ 	CPUHP_AP_PERF_RISCV_STARTING,
+ 	CPUHP_AP_ARM_L2X0_STARTING,
+ 	CPUHP_AP_EXYNOS4_MCT_TIMER_STARTING,
++	CPUHP_AP_EXYNOS8895_CPUPM_STARTING,
+ 	CPUHP_AP_ARM_ARCH_TIMER_STARTING,
+ 	CPUHP_AP_ARM_ARCH_TIMER_EVTSTRM_STARTING,
+ 	CPUHP_AP_ARM_GLOBAL_TIMER_STARTING,

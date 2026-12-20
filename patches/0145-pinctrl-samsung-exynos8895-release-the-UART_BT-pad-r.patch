@@ -1,0 +1,33 @@
+From 2c4d4454ba7ecc86b160b132680c3209a3ab65b4 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 8 Dec 2026 21:20:00 +0000
+Subject: [PATCH 145/163] pinctrl: samsung: exynos8895: release the UART_BT pad
+ retention too
+
+The retention list came from Samsung's PMUCAL SLEEP exit sequence, where
+PAD_RETENTION_UART_BT_OPTION (0x3188) is commented out: on Samsung's kernel
+the serial driver releases it for the Bluetooth port on resume
+(s3c24xx_serial_resume). Mainline's doesn't, so after deep sleep the
+Bluetooth UART pads (gpa4-1..4) stayed frozen (PMU 0x3184 reads 0x10000
+instead of 0x1): every HCI command timed out (0x0c01 on resume, 0x0c03 even
+after powering the chip off and on), while the UART's registers, clocks and
+pin functions were unchanged. Release it with the others, after the last
+pin controller has resumed and before the UART is used.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/pinctrl/samsung/pinctrl-exynos-arm64.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c b/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c
+index 199c8e49e..22180983c 100644
+--- a/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c
++++ b/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c
+@@ -1861,6 +1861,7 @@ static const u32 exynos8895_retention_regs[] = {
+ 	0x3108,		/* PAD_RETENTION_MMC2_OPTION */
+ 	0x3128,		/* PAD_RETENTION_PCIE_OPTION */
+ 	0x3168,		/* PAD_RETENTION_UFS_CARD_OPTION */
++	0x3188,		/* PAD_RETENTION_UART_BT_OPTION (Samsung: by the serial driver) */
+ };
+ 
+ static const struct samsung_retention_data exynos8895_retention_data __initconst = {

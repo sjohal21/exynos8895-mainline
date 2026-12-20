@@ -1,0 +1,67 @@
+From 1271f7fdc91c6b2b992a59cc3cfd70e8b19d92b8 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 7 Dec 2026 20:06:28 +0000
+Subject: [PATCH 148/163] drm/exynos: exynos8895-decon: release the D-PHY
+ isolation before the cold start
+
+System SLEEP puts the MIPI D-PHY back in isolation (PMU MIPI_PHY_M4S4
+control, bit 0 = isolation bypass, which the bootloader sets). The cold
+start then reset and clocked an isolated D-PHY and the phone hung when the
+display was turned on after a deep sleep. Set the bypass first, as the
+vendor kernel's phy_power_on() does for the DSI PHY (its reset is left to
+the DSIM).
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/gpu/drm/exynos/exynos8895_drm_decon.c | 21 +++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+index abbd731e6..cedcbbdfa 100644
+--- a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+@@ -29,6 +29,8 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/soc/samsung/exynos-pmu.h>
+ 
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_color_mgmt.h>
+@@ -284,6 +286,10 @@ static void decon8895_save_boot_state(struct decon8895_context *ctx)
+ 
+ #define dsim_saved(ctx, off)	((ctx)->dsim_save[(off) / 4])
+ 
++/* the DSI D-PHY's PMU control (vendor DT: mipi_phy_dsim, isolation = <0x710>) */
++#define EXYNOS8895_PMU_MIPI_PHY_M4S4	0x710
++#define EXYNOS8895_MIPI_PHY_ISO_BYPASS	BIT(0)
++
+ static void decon8895_dsim_rmw(struct decon8895_context *ctx, u32 off, u32 mask, u32 val)
+ {
+ 	writel((readl(ctx->dsim + off) & ~mask) | (val & mask), ctx->dsim + off);
+@@ -291,9 +297,24 @@ static void decon8895_dsim_rmw(struct decon8895_context *ctx, u32 off, u32 mask,
+ 
+ static int decon8895_dsim_cold_start(struct decon8895_context *ctx)
+ {
++	struct regmap *pmu;
+ 	u32 val;
+ 	int ret, off;
+ 
++	/*
++	 * SLEEP isolates the MIPI D-PHY again (PMU MIPI_PHY_M4S4 control, bit 0 =
++	 * isolation bypass, set by the bootloader): release it before the first
++	 * D-PHY access, as the vendor's phy_power_on() does.
++	 */
++	pmu = exynos_get_pmu_regmap();
++	if (IS_ERR(pmu))
++		return PTR_ERR(pmu);
++	ret = regmap_update_bits(pmu, EXYNOS8895_PMU_MIPI_PHY_M4S4,
++				 EXYNOS8895_MIPI_PHY_ISO_BYPASS,
++				 EXYNOS8895_MIPI_PHY_ISO_BYPASS);
++	if (ret)
++		return ret;
++
+ 	/* D-PHY reset (active low), then a DSIM software reset */
+ 	decon8895_dsim_rmw(ctx, DSIM_SWRST, DSIM_DPHY_RST, 0);
+ 	writel(readl(ctx->dsim + DSIM_SWRST) | DSIM_SWRST_RESET, ctx->dsim + DSIM_SWRST);

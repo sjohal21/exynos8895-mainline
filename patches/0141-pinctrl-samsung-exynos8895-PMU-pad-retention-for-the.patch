@@ -1,0 +1,60 @@
+From 2b3313415a6c9915cb155539e2ae7eb42c9656ba Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Fri, 27 Nov 2026 22:46:38 +0000
+Subject: [PATCH 141/163] pinctrl: samsung: exynos8895: PMU pad retention for
+ the alive controller
+
+Gives the alive controller the PMU regmap, so the external interrupt
+wake-up mask (PMU 0x60c) is written before system sleep, and releases the
+pad retention (bit 28 of the PAD_RETENTION_*_OPTION registers, the list of
+Samsung's PMUCAL SLEEP exit sequence) on resume.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../pinctrl/samsung/pinctrl-exynos-arm64.c    | 26 +++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c b/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c
+index 1aa977d2a..e672d2140 100644
+--- a/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c
++++ b/drivers/pinctrl/samsung/pinctrl-exynos-arm64.c
+@@ -1841,6 +1841,31 @@ static const struct samsung_pin_bank_data exynos8895_pin_banks7[] __initconst =
+ 	EXYNOS_PIN_BANK_EINTG(2, 0x1a0, "gpg0", 0x34),
+ };
+ 
++/*
++ * PMU pad retention of the Exynos8895 (released on resume from system sleep),
++ * from Samsung's PMUCAL exit sequence for the SLEEP mode. Also gives the alive
++ * controller the PMU regmap for the external interrupt wake-up mask.
++ */
++static const u32 exynos8895_retention_regs[] = {
++	0x3008,		/* PAD_RETENTION_LPDDR4_OPTION */
++	0x3068,		/* PAD_RETENTION_TOP_OPTION */
++	0x3088,		/* PAD_RETENTION_SPI_OPTION */
++	0x30a8,		/* PAD_RETENTION_BOOTLDO_0_OPTION */
++	0x30c8,		/* PAD_RETENTION_BOOTLDO_1_OPTION */
++	0x30e8,		/* PAD_RETENTION_MMC0_OPTION */
++	0x3108,		/* PAD_RETENTION_MMC2_OPTION */
++	0x3128,		/* PAD_RETENTION_PCIE_OPTION */
++	0x3168,		/* PAD_RETENTION_UFS_CARD_OPTION */
++};
++
++static const struct samsung_retention_data exynos8895_retention_data __initconst = {
++	.regs	 = exynos8895_retention_regs,
++	.nr_regs = ARRAY_SIZE(exynos8895_retention_regs),
++	.value	 = EXYNOS_WAKEUP_FROM_LOWPWR,
++	.refcnt	 = &exynos_shared_retention_refcnt,
++	.init	 = exynos_retention_init,
++};
++
+ static const struct samsung_pin_ctrl exynos8895_pin_ctrl[] __initconst = {
+ 	{
+ 		/* pin-controller instance 0 ALIVE data */
+@@ -1850,6 +1875,7 @@ static const struct samsung_pin_ctrl exynos8895_pin_ctrl[] __initconst = {
+ 		.eint_wkup_init = exynos_eint_wkup_init,
+ 		.suspend	= exynos_pinctrl_suspend,
+ 		.resume		= exynos_pinctrl_resume,
++		.retention_data	= &exynos8895_retention_data,
+ 	}, {
+ 		/* pin-controller instance 1 ABOX data */
+ 		.pin_banks	= exynos8895_pin_banks1,
