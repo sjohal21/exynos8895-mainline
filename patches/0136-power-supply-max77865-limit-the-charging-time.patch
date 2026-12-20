@@ -1,0 +1,154 @@
+From ce29295f159c5b3263f8ceb650fa38c14f092c15 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 16 Dec 2026 23:29:34 +0000
+Subject: [PATCH 136/137] power: supply: max77865: limit the charging time
+
+A worn battery may never get down to the termination current and would be
+charged for ever. As the vendor kernel does, stop after three hours at the
+battery's highest charge current, or proportionally later at a lower one,
+until the charger is unplugged.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/power/supply/max77865_charger.c | 65 +++++++++++++++++++++++--
+ 1 file changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/power/supply/max77865_charger.c b/drivers/power/supply/max77865_charger.c
+index 8ead26b33..33efb1f06 100644
+--- a/drivers/power/supply/max77865_charger.c
++++ b/drivers/power/supply/max77865_charger.c
+@@ -27,6 +27,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/i2c.h>
++#include <linux/ktime.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+@@ -138,6 +139,11 @@
+ #define MAX77865_USB_TEMP_HOT_RECOVER	75000
+ /* without a battery temperature, charge as from a computer port */
+ #define MAX77865_NO_TEMP_CC_UA		500000
++/*
++ * The vendor's charging time limit, for the battery's highest charge
++ * current: a lower one gets proportionally more time
++ */
++#define MAX77865_CHARGE_TIME_S		(3 * 60 * 60)
+ /* Type-C current advertisements of the source (5 V) */
+ #define MAX77865_TYPEC_1500MA		1500000
+ #define MAX77865_TYPEC_3000MA		3000000
+@@ -170,6 +176,11 @@ struct max77865_charger {
+ 	int health;
+ 	/* the USB port is too hot */
+ 	bool usb_hot;
++	/* charging took too long: off until the charger is unplugged */
++	bool expired;
++	/* charge current times time since the start of the charge, in uAs */
++	u64 charge_uas;
++	ktime_t last_poll;
+ 	bool online;
+ 	int status;
+ 	bool inhibit;
+@@ -482,7 +493,7 @@ static void max77865_charger_update_usb_temp(struct max77865_charger *chg)
+ static int max77865_charger_apply(struct max77865_charger *chg)
+ {
+ 	int input_limit, cc, cv = min(chg->cv_max, chg->user_cv);
+-	bool enable = !chg->inhibit;
++	bool enable = !chg->inhibit && !chg->expired;
+ 	unsigned int val;
+ 	int ret;
+ 
+@@ -544,6 +555,42 @@ static int max77865_charger_apply(struct max77865_charger *chg)
+ 				  enable ? MAX77865_CHG_CNFG_00_CHG : 0);
+ }
+ 
++/*
++ * A worn battery may never reach the termination current. Add up what the
++ * charger may have put in and give up after the vendor's limit; suspended
++ * time counts.
++ */
++static void max77865_charger_update_time(struct max77865_charger *chg)
++{
++	ktime_t now = ktime_get_boottime();
++	s64 ms = ktime_ms_delta(now, chg->last_poll);
++	int uv = 5000000, ua;
++
++	chg->last_poll = now;
++
++	if (!chg->online || chg->status == POWER_SUPPLY_STATUS_FULL) {
++		chg->charge_uas = 0;
++		if (!chg->online)
++			chg->expired = false;
++		return;
++	}
++	if (chg->status != POWER_SUPPLY_STATUS_CHARGING || chg->expired)
++		return;
++
++	if (chg->qc == MAX77865_QC_9V)
++		uv = 9000000;
++	else if (chg->eff_type == POWER_SUPPLY_USB_TYPE_PD)
++		uv = chg->src_uv;
++	ua = min_t(u64, chg->cc,
++		   div_u64((u64)chg->input_limit * uv, chg->cv_max));
++	chg->charge_uas += div_u64((u64)ua * ms, MSEC_PER_SEC);
++
++	if (chg->charge_uas >= (u64)chg->cc_max * MAX77865_CHARGE_TIME_S) {
++		chg->expired = true;
++		dev_warn(chg->dev, "charging took too long, stopped\n");
++	}
++}
++
+ static int max77865_qc_vbadc(struct max77865_charger *chg)
+ {
+ 	unsigned int gp;
+@@ -625,7 +672,7 @@ static void max77865_charger_poll(struct work_struct *work)
+ 	struct max77865_charger *chg = container_of(work, struct max77865_charger,
+ 						    poll.work);
+ 	enum power_supply_usb_type usb_type, src_type, eff_type;
+-	bool online, usb_hot, changed, try_qc = false;
++	bool online, usb_hot, expired, changed, try_qc = false;
+ 	int health, status, src_uv, src_ua;
+ 
+ 	/* clear the charger watchdog */
+@@ -653,6 +700,7 @@ static void max77865_charger_poll(struct work_struct *work)
+ 		  health != chg->health || usb_hot != chg->usb_hot ||
+ 		  src_type != chg->src_type ||
+ 		  src_uv != chg->src_uv || src_ua != chg->src_ua;
++	expired = chg->expired;
+ 	chg->usb_type = usb_type;
+ 	chg->online = online;
+ 	chg->src_type = src_type;
+@@ -691,6 +739,10 @@ static void max77865_charger_poll(struct work_struct *work)
+ 		try_qc = ++chg->dcp_polls >= 2;
+ 	}
+ 
++	max77865_charger_update_time(chg);
++	if (expired != chg->expired)
++		changed = true;
++
+ 	/* also restores the settings should the charger have reset them */
+ 	if (max77865_charger_apply(chg))
+ 		dev_err_ratelimited(chg->dev, "failed to set the charging limits\n");
+@@ -747,8 +799,12 @@ static int max77865_charger_get_property(struct power_supply *psy,
+ 		ret = max77865_charger_charge_type(chg, &val->intval);
+ 		break;
+ 	case POWER_SUPPLY_PROP_HEALTH:
+-		val->intval = chg->usb_hot ? POWER_SUPPLY_HEALTH_OVERHEAT :
+-					     chg->health;
++		if (chg->usb_hot)
++			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
++		else if (chg->expired && chg->health == POWER_SUPPLY_HEALTH_GOOD)
++			val->intval = POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE;
++		else
++			val->intval = chg->health;
+ 		break;
+ 	case POWER_SUPPLY_PROP_USB_TYPE:
+ 		val->intval = chg->online ? chg->eff_type :
+@@ -1081,6 +1137,7 @@ static int max77865_charger_probe(struct i2c_client *client)
+ 	chg->health = POWER_SUPPLY_HEALTH_UNKNOWN;
+ 	chg->status = POWER_SUPPLY_STATUS_UNKNOWN;
+ 	chg->online = true;
++	chg->last_poll = ktime_get_boottime();
+ 	chg->user_input_limit = INT_MAX;
+ 	chg->user_cc = INT_MAX;
+ 	chg->user_cv = INT_MAX;

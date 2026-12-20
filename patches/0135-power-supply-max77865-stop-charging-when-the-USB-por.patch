@@ -1,0 +1,134 @@
+From 18e71061aadc52a7fb3d9863c57dda7707a0d875 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 16 Dec 2026 23:29:34 +0000
+Subject: [PATCH 135/137] power: supply: max77865: stop charging when the USB
+ port is hot
+
+The USB port has a temperature sensor, but nothing acted on it below the
+90 C at which the thermal zone shuts the phone down. Stop charging and draw
+the least input current from 80 C until it is back under 75 C, the limits
+of the vendor kernel.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/power/supply/max77865_charger.c | 49 +++++++++++++++++++++++--
+ 1 file changed, 46 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/power/supply/max77865_charger.c b/drivers/power/supply/max77865_charger.c
+index 1c3903109..8ead26b33 100644
+--- a/drivers/power/supply/max77865_charger.c
++++ b/drivers/power/supply/max77865_charger.c
+@@ -133,6 +133,9 @@
+ #define MAX77865_COOL_CC_PERCENT	22
+ #define MAX77865_WARM_CC_PERCENT	34
+ #define MAX77865_WARM_CV_UV		4150000
++/* USB port temperature limit of the vendor kernel, in milli-Celsius */
++#define MAX77865_USB_TEMP_HOT		80000
++#define MAX77865_USB_TEMP_HOT_RECOVER	75000
+ /* without a battery temperature, charge as from a computer port */
+ #define MAX77865_NO_TEMP_CC_UA		500000
+ /* Type-C current advertisements of the source (5 V) */
+@@ -155,6 +158,7 @@ struct max77865_charger {
+ 	struct regmap *muic;
+ 	struct power_supply *psy;
+ 	struct thermal_zone_device *battery_tz;
++	struct thermal_zone_device *usb_tz;
+ 	struct delayed_work poll;
+ 	/* protects everything below */
+ 	struct mutex lock;
+@@ -164,6 +168,8 @@ struct max77865_charger {
+ 	int src_uv;
+ 	int src_ua;
+ 	int health;
++	/* the USB port is too hot */
++	bool usb_hot;
+ 	bool online;
+ 	int status;
+ 	bool inhibit;
+@@ -444,6 +450,34 @@ static void max77865_charger_update_health(struct max77865_charger *chg)
+ 	chg->health = health;
+ }
+ 
++/* a bad contact or dirt in the USB port heats it up: stop drawing current */
++static void max77865_charger_update_usb_temp(struct max77865_charger *chg)
++{
++	bool hot = chg->usb_hot;
++	int temp;
++
++	if (!chg->usb_tz) {
++		chg->usb_tz = thermal_zone_get_zone_by_name("usb-thermal");
++		if (IS_ERR(chg->usb_tz))
++			chg->usb_tz = NULL;
++	}
++
++	/* not every board has the sensor; keep the last state on an error */
++	if (!chg->usb_tz || thermal_zone_get_temp(chg->usb_tz, &temp))
++		return;
++
++	if (temp >= MAX77865_USB_TEMP_HOT)
++		hot = true;
++	else if (temp < MAX77865_USB_TEMP_HOT_RECOVER)
++		hot = false;
++
++	if (hot != chg->usb_hot)
++		dev_warn(chg->dev, "USB port at %d.%d C: %s\n", temp / 1000,
++			 abs(temp % 1000) / 100,
++			 hot ? "hot, charging stopped" : "normal");
++	chg->usb_hot = hot;
++}
++
+ /* program the limits for the current charger type, health and user caps */
+ static int max77865_charger_apply(struct max77865_charger *chg)
+ {
+@@ -475,6 +509,11 @@ static int max77865_charger_apply(struct max77865_charger *chg)
+ 		break;
+ 	}
+ 
++	if (chg->usb_hot) {
++		enable = false;
++		input_limit = MAX77865_CHG_CHGIN_ILIM_MIN_UA;
++	}
++
+ 	/* registers are only written when they differ */
+ 	val = clamp(input_limit, MAX77865_CHG_CHGIN_ILIM_MIN_UA,
+ 		    MAX77865_CHG_CHGIN_ILIM_MAX_UA) /
+@@ -586,7 +625,7 @@ static void max77865_charger_poll(struct work_struct *work)
+ 	struct max77865_charger *chg = container_of(work, struct max77865_charger,
+ 						    poll.work);
+ 	enum power_supply_usb_type usb_type, src_type, eff_type;
+-	bool online, changed, try_qc = false;
++	bool online, usb_hot, changed, try_qc = false;
+ 	int health, status, src_uv, src_ua;
+ 
+ 	/* clear the charger watchdog */
+@@ -598,8 +637,10 @@ static void max77865_charger_poll(struct work_struct *work)
+ 	mutex_lock(&chg->lock);
+ 	usb_type = max77865_charger_detect(chg, &online);
+ 	health = chg->health;
++	usb_hot = chg->usb_hot;
+ 	eff_type = chg->eff_type;
+ 	max77865_charger_update_health(chg);
++	max77865_charger_update_usb_temp(chg);
+ 
+ 	if (src_type != chg->src_type || src_uv != chg->src_uv ||
+ 	    src_ua != chg->src_ua)
+@@ -609,7 +650,8 @@ static void max77865_charger_poll(struct work_struct *work)
+ 			 src_uv / 1000, src_ua / 1000);
+ 
+ 	changed = usb_type != chg->usb_type || online != chg->online ||
+-		  health != chg->health || src_type != chg->src_type ||
++		  health != chg->health || usb_hot != chg->usb_hot ||
++		  src_type != chg->src_type ||
+ 		  src_uv != chg->src_uv || src_ua != chg->src_ua;
+ 	chg->usb_type = usb_type;
+ 	chg->online = online;
+@@ -705,7 +747,8 @@ static int max77865_charger_get_property(struct power_supply *psy,
+ 		ret = max77865_charger_charge_type(chg, &val->intval);
+ 		break;
+ 	case POWER_SUPPLY_PROP_HEALTH:
+-		val->intval = chg->health;
++		val->intval = chg->usb_hot ? POWER_SUPPLY_HEALTH_OVERHEAT :
++					     chg->health;
+ 		break;
+ 	case POWER_SUPPLY_PROP_USB_TYPE:
+ 		val->intval = chg->online ? chg->eff_type :

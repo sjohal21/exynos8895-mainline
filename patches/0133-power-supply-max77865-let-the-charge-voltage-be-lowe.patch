@@ -1,0 +1,67 @@
+From 447d998c081eeff2a2a9080ae8382efc2ab48869 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 16 Dec 2026 23:29:34 +0000
+Subject: [PATCH 133/137] power: supply: max77865: let the charge voltage be
+ lowered
+
+Samsung charges an aged battery to a lower voltage (on the Galaxy S8 4.35 V
+when new, down to 4.2375 V from 1000 cycles). Make constant_charge_voltage
+writable, as the current limits are: a value above the battery's maximum
+has no effect.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/power/supply/max77865_charger.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/max77865_charger.c b/drivers/power/supply/max77865_charger.c
+index 0893fccd0..6c8538dab 100644
+--- a/drivers/power/supply/max77865_charger.c
++++ b/drivers/power/supply/max77865_charger.c
+@@ -163,6 +163,7 @@ struct max77865_charger {
+ 	bool inhibit;
+ 	int user_input_limit;
+ 	int user_cc;
++	int user_cv;
+ 	int cc_max;
+ 	int cv_max;
+ 	int input_limit;
+@@ -438,7 +439,7 @@ static void max77865_charger_update_health(struct max77865_charger *chg)
+ /* program the limits for the current charger type, health and user caps */
+ static int max77865_charger_apply(struct max77865_charger *chg)
+ {
+-	int input_limit, cc, cv = chg->cv_max;
++	int input_limit, cc, cv = min(chg->cv_max, chg->user_cv);
+ 	bool enable = !chg->inhibit;
+ 	unsigned int val;
+ 	int ret;
+@@ -765,6 +766,13 @@ static int max77865_charger_set_property(struct power_supply *psy,
+ 		}
+ 		chg->user_cc = val->intval;
+ 		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		if (val->intval < MAX77865_CHG_CV_MIN_UV) {
++			ret = -EINVAL;
++			goto out;
++		}
++		chg->user_cv = val->intval;
++		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		if (val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+ 		    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) {
+@@ -795,6 +803,7 @@ static int max77865_charger_property_is_writeable(struct power_supply *psy,
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+ 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		return 1;
+ 	default:
+@@ -1020,6 +1029,7 @@ static int max77865_charger_probe(struct i2c_client *client)
+ 	chg->online = true;
+ 	chg->user_input_limit = INT_MAX;
+ 	chg->user_cc = INT_MAX;
++	chg->user_cv = INT_MAX;
+ 	chg->src_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+ 	chg->eff_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+ 

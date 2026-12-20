@@ -1,0 +1,76 @@
+From d468edeaeeb7c2efaaabf8de96e3af8c5b03003a Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 16 Dec 2026 23:29:34 +0000
+Subject: [PATCH 134/137] power: supply: max77865: reduced charge currents by
+ battery size
+
+The charge currents for a cool and a warm battery were those of the Galaxy
+S8+ (3500 mAh) on every phone; the vendor's are lower for the S8 (3000 mAh)
+and the Note 8 (3300 mAh). Take them from the design capacity.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/power/supply/max77865_charger.c | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/power/supply/max77865_charger.c b/drivers/power/supply/max77865_charger.c
+index 6c8538dab..1c3903109 100644
+--- a/drivers/power/supply/max77865_charger.c
++++ b/drivers/power/supply/max77865_charger.c
+@@ -124,8 +124,14 @@
+ #define MAX77865_TEMP_WARM_RECOVER	39000
+ #define MAX77865_TEMP_HOT		50000
+ #define MAX77865_TEMP_HOT_RECOVER	45000
+-#define MAX77865_COOL_CC_UA		800000
+-#define MAX77865_WARM_CC_UA		1250000
++/*
++ * Charge current for a cool and a warm battery, as a share of the design
++ * capacity: just under the vendor's values for the S8 (700 and 1090 mA at
++ * 3000 mAh), S8+ (800 and 1250 mA at 3500 mAh) and Note 8 (750 and 1150 mA
++ * at 3300 mAh)
++ */
++#define MAX77865_COOL_CC_PERCENT	22
++#define MAX77865_WARM_CC_PERCENT	34
+ #define MAX77865_WARM_CV_UV		4150000
+ /* without a battery temperature, charge as from a computer port */
+ #define MAX77865_NO_TEMP_CC_UA		500000
+@@ -165,6 +171,8 @@ struct max77865_charger {
+ 	int user_cc;
+ 	int user_cv;
+ 	int cc_max;
++	int cc_cool;
++	int cc_warm;
+ 	int cv_max;
+ 	int input_limit;
+ 	int cc;
+@@ -454,10 +462,10 @@ static int max77865_charger_apply(struct max77865_charger *chg)
+ 		enable = false;
+ 		break;
+ 	case POWER_SUPPLY_HEALTH_COOL:
+-		cc = min(cc, MAX77865_COOL_CC_UA);
++		cc = min(cc, chg->cc_cool);
+ 		break;
+ 	case POWER_SUPPLY_HEALTH_WARM:
+-		cc = min(cc, MAX77865_WARM_CC_UA);
++		cc = min(cc, chg->cc_warm);
+ 		cv = min(cv, MAX77865_WARM_CV_UV);
+ 		break;
+ 	case POWER_SUPPLY_HEALTH_GOOD:
+@@ -974,12 +982,15 @@ static int max77865_charger_init_battery(struct max77865_charger *chg)
+ 				     "no monitored battery information\n");
+ 
+ 	if (info->constant_charge_current_max_ua <= 0 ||
+-	    info->constant_charge_voltage_max_uv <= 0)
++	    info->constant_charge_voltage_max_uv <= 0 ||
++	    info->charge_full_design_uah <= 0)
+ 		return dev_err_probe(chg->dev, -EINVAL,
+-				     "battery charge current or voltage missing\n");
++				     "battery capacity, charge current or voltage missing\n");
+ 
+ 	chg->cc_max = info->constant_charge_current_max_ua;
+ 	chg->cv_max = info->constant_charge_voltage_max_uv;
++	chg->cc_cool = info->charge_full_design_uah / 100 * MAX77865_COOL_CC_PERCENT;
++	chg->cc_warm = info->charge_full_design_uah / 100 * MAX77865_WARM_CC_PERCENT;
+ 
+ 	if (info->charge_term_current_ua > 0) {
+ 		val = (clamp(info->charge_term_current_ua,

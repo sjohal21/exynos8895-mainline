@@ -1,0 +1,145 @@
+From c9e1d049e3168f76a88ecbcc196f25e1ba9b8ad2 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 16 Dec 2026 23:30:09 +0000
+Subject: [PATCH 137/137] power: supply: max77865: check the battery during
+ system sleep
+
+While the system slept with a charger connected, nothing looked at the
+battery's temperature, and the charger's watchdog was turned off: charging
+went on with the last settings whatever happened.
+
+Wake up every minute while the battery charges, and once an hour when it
+is full, as the vendor kernel does (every 30 s there). Keep the watchdog on
+while charging, so that charging stops after about 95 s if the system
+doesn't come back for the next check.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/power/supply/max77865_charger.c | 65 ++++++++++++++++++++++---
+ 1 file changed, 59 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/power/supply/max77865_charger.c b/drivers/power/supply/max77865_charger.c
+index 33efb1f06..173692152 100644
+--- a/drivers/power/supply/max77865_charger.c
++++ b/drivers/power/supply/max77865_charger.c
+@@ -24,6 +24,7 @@
+  * parameter turns this off. Samsung's own AFC (a serial protocol on D-) is not done.
+  */
+ 
++#include <linux/alarmtimer.h>
+ #include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/i2c.h>
+@@ -116,6 +117,13 @@
+ /* the charger watchdog expires after about 95 s */
+ #define MAX77865_POLL_INTERVAL		(5 * HZ)
+ 
++/*
++ * How often to wake up from system sleep to check the battery: while it
++ * charges, before the watchdog expires, and once it is full
++ */
++#define MAX77865_SLEEP_CHARGING_S	60
++#define MAX77865_SLEEP_FULL_S		3600
++
+ /* battery temperature ranges of the vendor kernel, in milli-Celsius */
+ #define MAX77865_TEMP_COLD		0
+ #define MAX77865_TEMP_COLD_RECOVER	5000
+@@ -166,6 +174,10 @@ struct max77865_charger {
+ 	struct thermal_zone_device *battery_tz;
+ 	struct thermal_zone_device *usb_tz;
+ 	struct delayed_work poll;
++	/* wakes the system up to check on a charging battery */
++	struct alarm sleep_alarm;
++	/* charging during system sleep: keep the watchdog on */
++	bool sleep_charging;
+ 	/* protects everything below */
+ 	struct mutex lock;
+ 	enum power_supply_usb_type usb_type;
+@@ -1044,6 +1056,7 @@ static void max77865_charger_stop_poll(void *data)
+ 	struct max77865_charger *chg = data;
+ 
+ 	disable_delayed_work_sync(&chg->poll);
++	alarm_cancel(&chg->sleep_alarm);
+ }
+ 
+ static int max77865_muic_init(struct max77865_charger *chg,
+@@ -1146,6 +1159,7 @@ static int max77865_charger_probe(struct i2c_client *client)
+ 
+ 	/* the supplier may call external_power_changed once we are registered */
+ 	INIT_DELAYED_WORK(&chg->poll, max77865_charger_poll);
++	alarm_init(&chg->sleep_alarm, ALARM_BOOTTIME, NULL);
+ 	disable_delayed_work(&chg->poll);
+ 
+ 	psy_cfg.drv_data = chg;
+@@ -1192,9 +1206,43 @@ static void max77865_charger_shutdown(struct i2c_client *client)
+ }
+ 
+ /*
+- * Nothing clears the charger watchdog while the system sleeps, and charging
+- * would stop when it expires: turn it off for the time of the suspend. The
+- * charger keeps the last current settings meanwhile.
++ * Nothing watches the battery while the system sleeps. Like the vendor
++ * kernel, wake up now and then to check it if the charger is connected.
++ * Before any device is suspended: the alarm timer has to know about it when
++ * its RTC is.
++ */
++static int max77865_charger_prepare(struct device *dev)
++{
++	struct max77865_charger *chg = dev_get_drvdata(dev);
++	int seconds = 0;
++
++	mutex_lock(&chg->lock);
++	chg->sleep_charging = chg->online &&
++			      chg->status == POWER_SUPPLY_STATUS_CHARGING;
++	if (chg->sleep_charging)
++		seconds = MAX77865_SLEEP_CHARGING_S;
++	else if (chg->online && chg->status == POWER_SUPPLY_STATUS_FULL)
++		seconds = MAX77865_SLEEP_FULL_S;
++	mutex_unlock(&chg->lock);
++
++	if (seconds)
++		alarm_start_timer(&chg->sleep_alarm, ktime_set(seconds, 0), true);
++
++	return 0;
++}
++
++static void max77865_charger_complete(struct device *dev)
++{
++	struct max77865_charger *chg = dev_get_drvdata(dev);
++
++	alarm_cancel(&chg->sleep_alarm);
++}
++
++/*
++ * The charger keeps the last settings during system sleep. The watchdog
++ * stays on while the battery charges: should the system not wake up for the
++ * next check, charging stops. Else nothing would clear it, so it is turned
++ * off.
+  */
+ static int max77865_charger_suspend(struct device *dev)
+ {
+@@ -1203,6 +1251,9 @@ static int max77865_charger_suspend(struct device *dev)
+ 	disable_delayed_work_sync(&chg->poll);
+ 	regmap_write_bits(chg->regmap, MAX77865_CHG_REG_CNFG_06,
+ 			  MAX77865_CHG_WDTCLR, MAX77865_CHG_WDTCLR_CLEAR);
++	if (chg->sleep_charging)
++		return 0;
++
+ 	return regmap_update_bits(chg->regmap, MAX77865_CHG_REG_CNFG_00,
+ 				  MAX77865_CHG_CNFG_00_WDTEN, 0);
+ }
+@@ -1222,9 +1273,11 @@ static int max77865_charger_resume(struct device *dev)
+ 	return ret;
+ }
+ 
+-static DEFINE_SIMPLE_DEV_PM_OPS(max77865_charger_pm_ops,
+-				max77865_charger_suspend,
+-				max77865_charger_resume);
++static const struct dev_pm_ops max77865_charger_pm_ops = {
++	.prepare = pm_sleep_ptr(max77865_charger_prepare),
++	.complete = pm_sleep_ptr(max77865_charger_complete),
++	SYSTEM_SLEEP_PM_OPS(max77865_charger_suspend, max77865_charger_resume)
++};
+ 
+ static const struct of_device_id max77865_charger_of_match[] = {
+ 	{ .compatible = "maxim,max77865-charger" },
