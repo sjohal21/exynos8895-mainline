@@ -1,0 +1,35 @@
+From e54a93f3d12b517f93ecd67809c590be51004bab Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 20 Dec 2026 14:25:24 +0000
+Subject: [PATCH] power: supply: max17042_battery: report the cycle count in
+ whole cycles
+
+The Cycles register of the MAX17042, MAX17047 and MAX17050 counts in 1 %
+of a full cycle (LSB 1 %, full scale 655.35 cycles), but it was reported
+as it is: a Galaxy S8's MAX17050 showed 690 cycles after 6.9. Divide by
+100 for these chips, so that the property is in cycles as documented.
+
+The MAX17055 and MAX77759 are left as they were.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/power/supply/max17042_battery.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/power/supply/max17042_battery.c b/drivers/power/supply/max17042_battery.c
+index 505a68c26..ba48f0c72 100644
+--- a/drivers/power/supply/max17042_battery.c
++++ b/drivers/power/supply/max17042_battery.c
+@@ -297,6 +297,12 @@ static int max17042_get_property(struct power_supply *psy,
+ 		if (ret < 0)
+ 			return ret;
+ 
++		/* the ModelGauge m3 chips count in 1 % of a cycle */
++		if (chip->chip_type == MAXIM_DEVICE_TYPE_MAX17042 ||
++		    chip->chip_type == MAXIM_DEVICE_TYPE_MAX17047 ||
++		    chip->chip_type == MAXIM_DEVICE_TYPE_MAX17050)
++			data /= 100;
++
+ 		val->intval = data;
+ 		break;
+ 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
