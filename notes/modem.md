@@ -5,8 +5,9 @@ works on `rmnet0` (13.5 Mbit/s down, ~1 Mbit/s up on my indoor test, ping
 15–30 ms). AT commands work. Since 2026-12-14 ModemManager drives the modem (own
 plugin, see below): registration, outgoing voice calls and mobile data. Call
 audio (downlink, earpiece) works on the `wip-call-audio` kernel branch, not
-merged yet. SMS, incoming calls, the call uplink (mic), PIN entry, IMS/VoLTE
-and suspend with the CP up are untested or missing.
+merged yet. Texts, airplane mode and s2idle with the CP up work (2026-12-21, on the S8).
+Incoming calls, the call uplink (mic), PIN entry and IMS/VoLTE are untested or
+missing.
 
 ## Pieces
 
@@ -160,14 +161,37 @@ Call audio limits: the voice firmware on the ABOX meets the CP once per
 firmware boot, so after a CP restart call audio needs a reboot. Booting the
 ABOX firmware again while the CP runs hangs the phone.
 
+## Texts, radio state, suspend (2026-12-21, on the S8)
+
+- **Texts**: received ones come as IPC `04 02` and must be confirmed with
+  `04 06`, or the network repeats the first and holds back the rest. Sending is
+  `04 01`; its notification carries the network's verdict (`0x80xx`: RP cause).
+- **Phone state** `01 07`: 1 low power, 2 normal. Going to low power takes about
+  5 s (it leaves the network first); asking for the state it is in gives
+  `0x8005`. The CP keeps the state in its NV.
+- **Network mode** `08 0a`: 1 is 2G only, 0x0b automatic. Also kept in the NV,
+  and only readable in the normal state (in low power it reads 0): a 2G-only
+  setting left behind looks like LTE not working.
+- **Display state** `0a 0f` EVENT `{on}`: with the display off the CP sends far
+  fewer signal and cell notifications.
+- **USSD** `0c 08` EXEC `{1 new | 2 reply | 3 cancel, 0x0f, len, GSM 7 bit}`; the
+  answer is a notification `{status, DCS, len, text}`, status being `+CUSD`'s m
+  plus 1. `0x81xx` is the network's SS error.
+- **Suspend**: the driver clears PDA_ACTIVE and interrupts the CP, as the vendor
+  driver does. The mailbox interrupt wakes the system (`cp_wake=0` to turn that
+  off). ModemManager removes the modem at every suspend by default;
+  `--test-quick-suspend-resume` keeps it.
+- The CP can ask for minimum CPU, MIF and INT clocks: logged, and counted in
+  debugfs `shannon/rings`; none seen so far.
+- `IOCTL_MODEM_FORCE_CRASH_EXIT` crashes the CP, to test the recovery.
+
 ## Next
 
 - serve the RFS file requests (OMC/audio data), write NV back to EFS safely
   (and `nv_data.bin.md5`)
 - call audio: from the `wip-call-audio` branch into proper code (ALSA or
   driver-side call routing), uplink test, ABOX restart for a new CP
-- incoming calls (`RING` / `+CLIP`, IPC `02 02`), SMS
-- a dialer (Plasma Dialer or GNOME Calls, not packaged on ARMtix), SMS
-  through ModemManager
-- CP crash handling (CRASH_EXIT, watchdog), suspend with the CP running
-  (wakelock/status bits), DT binding and cleanup for upstream
+- incoming calls (`RING` / `+CLIP`, IPC `02 02`)
+- a dialer (Plasma Dialer or GNOME Calls, not packaged on ARMtix)
+- restarting shannond after a CP crash (it exits then), suspend-to-RAM with the
+  CP running, DT binding and cleanup for upstream
