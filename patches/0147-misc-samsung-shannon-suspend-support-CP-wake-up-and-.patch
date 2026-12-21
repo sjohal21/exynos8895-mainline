@@ -1,0 +1,245 @@
+From 8b3ce1c014b6d8a3086e7db0a25ab862025d4993 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 21 Dec 2026 12:44:10 +0000
+Subject: [PATCH 147/147] misc: samsung-shannon: suspend support, CP wake-up and
+ wakelock
+
+Tell the CP when the AP goes to sleep and wakes up (the PDA_ACTIVE status
+bit, the time and an interrupt), as the vendor driver does around every
+suspend. Without it the CP took the AP for awake all the time.
+
+Arm the mailbox interrupt as a wake-up source, so that texts and calls wake
+the system from suspend-to-idle (module parameter cp_wake), and hold a
+wakeup source while the CP asks for it with its wakelock bit.
+
+Record the CPU, MIF and INT clock floors the CP asks for (log and debugfs);
+nothing acts on them yet.
+
+Implement MODEM_FORCE_CRASH_EXIT, for testing the crash recovery.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/misc/samsung-shannon.c | 117 +++++++++++++++++++++++++++++++++
+ 1 file changed, 117 insertions(+)
+
+diff --git a/drivers/misc/samsung-shannon.c b/drivers/misc/samsung-shannon.c
+index 2e6d614dc..a58fae8b3 100644
+--- a/drivers/misc/samsung-shannon.c
++++ b/drivers/misc/samsung-shannon.c
+@@ -30,11 +30,13 @@
+ #include <linux/of.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/poll.h>
+ #include <linux/seq_file.h>
+ #include <linux/regmap.h>
+ #include <linux/skbuff.h>
+ #include <linux/slab.h>
++#include <linux/timekeeping.h>
+ #include <linux/uaccess.h>
+ #include <linux/unaligned.h>
+ #include <linux/wwan.h>
+@@ -55,10 +57,17 @@
+ #define MBX_CP2AP_MSG		1
+ #define MBX_AP2CP_STATUS	2
+ #define MBX_CP2AP_STATUS	3
++#define MBX_CP2AP_PERF_CPU	5	/* clock floors the CP asks for */
++#define MBX_AP2CP_TIME		9	/* time of the last suspend or resume */
++
++/* fields of MBX_AP2CP_TIME: time within the hour */
++#define AP_TIME_SEC		GENMASK(31, 20)
++#define AP_TIME_USEC		GENMASK(19, 0)
+ 
+ /* AP to CP interrupts */
+ #define INT_AP2CP_MSG		0
+ #define INT_AP2CP_WAKEUP	1
++#define INT_AP2CP_ACTIVE	3
+ 
+ /* CP to AP interrupts */
+ #define IRQ_CP2AP_MSG		0
+@@ -384,6 +393,11 @@ struct shannon {
+ 	unsigned int desc_alloc, buff_alloc;
+ 	struct dentry *debugfs;
+ 	struct work_struct wwan_work;	/* AT port while the CP is online */
++
++	struct wakeup_source *cp_ws;	/* the CP keeps the system awake */
++	bool irq_wake;			/* armed for this suspend */
++	u32 perf_req[3];		/* last requests: CPU, MIF, INT */
++	unsigned int perf_count[3];
+ };
+ 
+ static const char *const state_names[] = {
+@@ -396,6 +410,10 @@ static int dump_rx;
+ module_param(dump_rx, int, 0644);
+ MODULE_PARM_DESC(dump_rx, "hex dump this many DL packets");
+ 
++static bool cp_wake = true;
++module_param(cp_wake, bool, 0644);
++MODULE_PARM_DESC(cp_wake, "let the CP wake the system from suspend");
++
+ static bool sipc5_ipc_ch(u8 ch)
+ {
+ 	return ch > 0 && (ch < 215 || ch > 234);
+@@ -729,6 +747,9 @@ static void shn_set_state(struct shannon *shn, enum modem_state state)
+ 	dev_info(shn->dev, "state %s -> %s\n", state_names[shn->state],
+ 		 state_names[state]);
+ 	shn->state = state;
++	/* a dead CP must not keep the system awake */
++	if (state != STATE_ONLINE)
++		__pm_relax(shn->cp_ws);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(shn->iods); i++) {
+ 		iod = &shn->iods[i];
+@@ -1261,6 +1282,26 @@ static irqreturn_t mbox_hardirq(int irq, void *data)
+ 	return IRQ_WAKE_THREAD;
+ }
+ 
++/*
++ * The CP asks for minimum CPU, MIF and INT clocks, as a level (1 is the
++ * lowest, 0 releases it) in the ECT clock tables; bit 31 of the CPU request
++ * selects the big cluster. Only recorded for now.
++ */
++static void shn_perf_req(struct shannon *shn, u32 pending)
++{
++	static const char *const names[] = { "CPU", "MIF", "INT" };
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		if (!(pending & BIT(IRQ_CP2AP_PERF_CPU + i)))
++			continue;
++		shn->perf_req[i] = mbox_get(shn, MBX_CP2AP_PERF_CPU + i);
++		shn->perf_count[i]++;
++		dev_info_ratelimited(shn->dev, "CP asks for %s level %#x\n",
++				     names[i], shn->perf_req[i]);
++	}
++}
++
+ static irqreturn_t mbox_thread(int irq, void *data)
+ {
+ 	struct shannon *shn = data;
+@@ -1282,6 +1323,13 @@ static irqreturn_t mbox_thread(int irq, void *data)
+ 			shn->ipc_up = false;
+ 			shn_set_state(shn, STATE_OFFLINE);
+ 		}
++		if (pending & BIT(IRQ_CP2AP_WAKELOCK)) {
++			if (st & CP_WAKELOCK)
++				__pm_stay_awake(shn->cp_ws);
++			else
++				__pm_relax(shn->cp_ws);
++		}
++		shn_perf_req(shn, pending);
+ 	}
+ 
+ 	for (;;) {
+@@ -1561,6 +1609,12 @@ static long shn_boot_ioctl(struct shannon *shn, unsigned int cmd,
+ 		ret = shn_security_req(shn, uarg);
+ 		break;
+ 	case IOCTL_MODEM_AIRPLANE_MODE:
++	case IOCTL_MODEM_FORCE_CRASH_EXIT:
++		/* for testing the recovery: the CP answers with CRASH_EXIT */
++		if (shn->state != STATE_ONLINE)
++			return -ENODEV;
++		send_cmd(shn, CMD_CRASH_EXIT);
++		return 0;
+ 	case IOCTL_MODEM_CRASH_REASON:
+ 		ret = 0;
+ 		break;
+@@ -1849,6 +1903,10 @@ static int shn_rings_show(struct seq_file *s, void *unused)
+ 	seq_printf(s, "ap status %#x cp status %#x ap2cp msg %#x cp2ap msg %#x\n",
+ 		   mbox_get(shn, MBX_AP2CP_STATUS), mbox_get(shn, MBX_CP2AP_STATUS),
+ 		   mbox_get(shn, MBX_AP2CP_MSG), mbox_get(shn, MBX_CP2AP_MSG));
++	seq_printf(s, "perf requests: CPU %#x (%u) MIF %#x (%u) INT %#x (%u)\n",
++		   shn->perf_req[0], shn->perf_count[0],
++		   shn->perf_req[1], shn->perf_count[1],
++		   shn->perf_req[2], shn->perf_count[2]);
+ 	if (!shn->sbd_active)
+ 		return 0;
+ 	for (i = 0; i < shn->num_links; i++) {
+@@ -2049,6 +2107,11 @@ static int shn_register(struct shannon *shn)
+ 	return ret;
+ }
+ 
++static void shn_ws_unregister(void *ws)
++{
++	wakeup_source_unregister(ws);
++}
++
+ static int shn_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -2106,6 +2169,14 @@ static int shn_probe(struct platform_device *pdev)
+ 	shn->irq_cp_reset_req = platform_get_irq_byname_optional(pdev,
+ 								 "cp-reset-req");
+ 
++	/* before the interrupts, so that it goes after them */
++	shn->cp_ws = wakeup_source_register(dev, "shannon-cp");
++	if (!shn->cp_ws)
++		return -ENOMEM;
++	ret = devm_add_action_or_reset(dev, shn_ws_unregister, shn->cp_ws);
++	if (ret)
++		return ret;
++
+ 	INIT_WORK(&shn->wwan_work, shn_wwan_work);
+ 	ret = shn_register(shn);
+ 	if (ret)
+@@ -2167,6 +2238,51 @@ static void shn_remove(struct platform_device *pdev)
+ 	shn_unregister(shn);
+ }
+ 
++/*
++ * Tell the CP whether the AP is awake, as the vendor driver does around
++ * every suspend, with the time.
++ */
++static void shn_set_active(struct shannon *shn, bool active)
++{
++	struct timespec64 ts;
++	u32 sec;
++
++	ktime_get_real_ts64(&ts);
++	div_u64_rem(ts.tv_sec, 3600, &sec);
++	mbox_set(shn, MBX_AP2CP_TIME, FIELD_PREP(AP_TIME_SEC, sec) |
++		 FIELD_PREP(AP_TIME_USEC, ts.tv_nsec / NSEC_PER_USEC));
++	mbox_update(shn, MBX_AP2CP_STATUS, AP_PDA_ACTIVE,
++		    active ? AP_PDA_ACTIVE : 0);
++	mbox_int(shn, INT_AP2CP_ACTIVE);
++}
++
++static int shn_suspend(struct device *dev)
++{
++	struct shannon *shn = dev_get_drvdata(dev);
++
++	if (shn->state != STATE_ONLINE)
++		return 0;
++	shn_set_active(shn, false);
++	if (cp_wake)
++		shn->irq_wake = !enable_irq_wake(shn->irq_mbox);
++	return 0;
++}
++
++static int shn_resume(struct device *dev)
++{
++	struct shannon *shn = dev_get_drvdata(dev);
++
++	if (shn->irq_wake) {
++		disable_irq_wake(shn->irq_mbox);
++		shn->irq_wake = false;
++	}
++	if (shn->state == STATE_ONLINE)
++		shn_set_active(shn, true);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(shn_pm_ops, shn_suspend, shn_resume);
++
+ static const struct of_device_id shn_of_match[] = {
+ 	{ .compatible = "samsung,exynos8895-shannon-modem" },
+ 	{ }
+@@ -2179,6 +2295,7 @@ static struct platform_driver shn_driver = {
+ 	.driver = {
+ 		.name = "samsung-shannon",
+ 		.of_match_table = shn_of_match,
++		.pm = pm_sleep_ptr(&shn_pm_ops),
+ 	},
+ };
+ module_platform_driver(shn_driver);
