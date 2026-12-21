@@ -17,7 +17,7 @@ $PH sh -s <<'REMOTE'
 set -e
 cd /root/build/mm
 # register the plugin before the plugin list is built
-awk '/^builtin_plugins = \[\]/ { print "plugins += {\x27plugin-shannon\x27: {\n  \x27plugin\x27: true,\n  \x27module\x27: {\x27sources\x27: files(\x27shannon/mm-shannond.c\x27, \x27shannon/mm-bearer-shannon.c\x27, \x27shannon/mm-broadband-modem-shannon.c\x27, \x27shannon/mm-plugin-shannon.c\x27), \x27include_directories\x27: plugins_incs, \x27c_args\x27: \x27-DMM_MODULE_NAME=\"shannon\"\x27},\n}}\n" } { print }' \
+awk '/^builtin_plugins = \[\]/ { print "plugins += {\x27plugin-shannon\x27: {\n  \x27plugin\x27: true,\n  \x27module\x27: {\x27sources\x27: files(\x27shannon/mm-shannond.c\x27, \x27shannon/mm-sms-shannon.c\x27, \x27shannon/mm-bearer-shannon.c\x27, \x27shannon/mm-broadband-modem-shannon.c\x27, \x27shannon/mm-plugin-shannon.c\x27), \x27include_directories\x27: plugins_incs, \x27c_args\x27: \x27-DMM_MODULE_NAME=\"shannon\"\x27},\n}}\n" } { print }' \
 	src/plugins/meson.build > m && mv m src/plugins/meson.build
 meson setup build --prefix=/usr --buildtype=plain \
 	-Dqmi=true -Dmbim=true -Dqrtr=true \

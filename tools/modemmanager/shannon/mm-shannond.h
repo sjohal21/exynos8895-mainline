@@ -6,7 +6,12 @@
 
 #include <glib.h>
 
-gchar *mm_shannond_request (const gchar  *command,
-                            GError      **error);
+#define MM_SHANNOND_SOCKET "/run/shannon.sock"
+
+gchar *mm_shannond_request      (const gchar  *command,
+                                 GError      **error);
+gchar *mm_shannond_request_full (const gchar  *command,
+                                 guint         timeout_secs,
+                                 GError      **error);
 
 #endif /* MM_SHANNOND_H */

@@ -19,15 +19,14 @@
 #include "mm-errors-types.h"
 #include "mm-shannond.h"
 
-#define SHANNOND_SOCKET "/run/shannon.sock"
-
 /* send one command line, return the reply (shannond ends it with "\n.\n") */
 gchar *
-mm_shannond_request (const gchar  *command,
-                     GError      **error)
+mm_shannond_request_full (const gchar  *command,
+                          guint         timeout_secs,
+                          GError      **error)
 {
     struct sockaddr_un  addr = { .sun_family = AF_UNIX };
-    struct timeval      timeout = { .tv_sec = 10 };
+    struct timeval      timeout = { .tv_sec = timeout_secs };
     g_autoptr(GString)  reply = NULL;
     g_autofree gchar   *line = NULL;
     gchar               buf[512];
@@ -35,11 +34,11 @@ mm_shannond_request (const gchar  *command,
     gsize               done = 0;
     int                 fd;
 
-    g_strlcpy (addr.sun_path, SHANNOND_SOCKET, sizeof (addr.sun_path));
+    g_strlcpy (addr.sun_path, MM_SHANNOND_SOCKET, sizeof (addr.sun_path));
     fd = socket (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0 || connect (fd, (struct sockaddr *) &addr, sizeof (addr)) < 0) {
         g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
-                     "cannot reach shannond at %s: %s", SHANNOND_SOCKET, g_strerror (errno));
+                     "cannot reach shannond at %s: %s", MM_SHANNOND_SOCKET, g_strerror (errno));
         if (fd >= 0)
             close (fd);
         return NULL;
@@ -73,4 +72,11 @@ mm_shannond_request (const gchar  *command,
     close (fd);
     g_string_truncate (reply, reply->len - 3);
     return g_string_free (g_steal_pointer (&reply), FALSE);
+}
+
+gchar *
+mm_shannond_request (const gchar  *command,
+                     GError      **error)
+{
+    return mm_shannond_request_full (command, 10, error);
 }

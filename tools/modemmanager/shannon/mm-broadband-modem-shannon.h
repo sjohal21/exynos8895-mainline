@@ -21,7 +21,9 @@ typedef struct _MMBroadbandModemShannon MMBroadbandModemShannon;
 typedef struct _MMBroadbandModemShannonClass MMBroadbandModemShannonClass;
 
 struct _MMBroadbandModemShannon {
-    MMBroadbandModem parent;
+    MMBroadbandModem  parent;
+    /*< private >*/
+    GCancellable     *sms_watch;
 };
 
 struct _MMBroadbandModemShannonClass {
@@ -29,6 +31,7 @@ struct _MMBroadbandModemShannonClass {
 };
 
 GType mm_broadband_modem_shannon_get_type (void);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC (MMBroadbandModemShannon, g_object_unref)
 
 MMBroadbandModemShannon *mm_broadband_modem_shannon_new (const gchar  *device,
                                                          const gchar  *physdev,

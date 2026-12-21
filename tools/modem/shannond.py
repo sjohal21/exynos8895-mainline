@@ -20,6 +20,13 @@
 #   answer                  answer the ringing call (ATA)
 #   hangup                  end the voice calls (AT+CHUP)
 #   status                  SIM / phone state / data calls / voice calls
+#   sms list                received texts: one "<id> <PDU in hex>" line each
+#   sms delete <id>...      delete received texts
+#   sms send <PDU in hex>   send a text (SMSC address, or 00 for the SIM's, and
+#                           SMS-SUBMIT TPDU). Replies once the network has
+#                           answered: "ok <message reference>" or "error ..."
+#   sms watch               keep the connection: a line "sms" now and after
+#                           every new text (no ".", unlike the replies)
 #
 # Voice calls are followed through the CP's IPC call status (group 0x02,
 # index 0x05) and logged as "voice ..." lines; incoming calls also through
@@ -27,12 +34,19 @@
 # audio yet (that needs the CP <-> ABOX voice path).
 #
 # The message layouts are those of Samsung's libsec-ril (IpcProtocol41*).
-# This is a test tool, not a RIL: no SMS, PIN entry or roaming logic.
+# Received texts come as IPC 0x0402 and not through the SIM's storage, so AT
+# doesn't list them. Each one is saved in SMS_DIR and only then confirmed to
+# the network (IPC 0x0406): without that the network sends the same text
+# again and again and holds back all later ones. Sending also goes over IPC
+# (0x0401): the CP doesn't answer +CMGS, and its AT channel hangs after it.
+#
+# This is a test tool, not a RIL: no PIN entry or roaming logic.
 import ctypes, fcntl, os, select, socket, struct, subprocess, sys, time
 
 NV = os.environ.get('NV', '/root/modem/efs/nv_data.bin')
 RADIO = os.environ.get('RADIO')
 SOCK = os.environ.get('SOCK', '/run/shannon.sock')
+SMS_DIR = os.environ.get('SMS_DIR', os.path.join(os.path.dirname(os.path.abspath(NV)), 'sms'))
 LOG = open(os.environ.get('LOG', '/root/modem/shannond.log'), 'a', buffering=1)
 AT_TIMEOUT = float(os.environ.get('AT_TIMEOUT', '30'))
 # call audio: CP voice path (1 handset, 2 speaker?) and volume, and the
@@ -133,13 +147,22 @@ def ipc_send(body):
     mseq = (mseq + 1) & 0xff or 1
     pkt = struct.pack('<HBB', 4 + len(body), mseq, 0) + body
     os.write(ipc, pkt)
-    log('ipc <-', pkt[:40].hex(' '))
+    if body[:2] == b'\x04\x01':     # a text: its content stays out of the log
+        log('ipc <-', pkt[:7].hex(' '), '... %d bytes' % len(pkt))
+    else:
+        log('ipc <-', pkt[:40].hex(' '))
     return mseq
 
 
 # ------------------------------------------------------------ IPC builders
 def msg_phone_state(on):
     return bytes([0x01, 0x07, 0x01]) + struct.pack('<H', 0x0202 if on else 0x0001)
+
+
+def msg_sms_report(tpid):
+    # SMS_DELIVER_REPORT as rild sends it: type 2, error 0 (le16), the
+    # transaction id of the incoming message, 0
+    return bytes([0x04, 0x06, 0x01, 2, 0, 0, tpid, 0])
 
 
 def msg_mobile_data(on):
@@ -184,15 +207,185 @@ def call_audio(on):
                          stdin=subprocess.DEVNULL, stdout=LOG, stderr=LOG)
 
 
+# ------------------------------------------------------------ received texts
+# one file <id>.pdu per message (per part of a long one): the SMSC address
+# and the SMS-DELIVER TPDU in hex, as +CMGL shows them
+sms_watchers = set()
+sms_recent = []     # the last PDUs, to recognise repeats of deleted texts too
+
+
+def sms_ids():
+    try:
+        return sorted(int(f[:-4]) for f in os.listdir(SMS_DIR)
+                      if f.endswith('.pdu') and f[:-4].isdigit())
+    except FileNotFoundError:
+        return []
+
+
+def sms_path(i):
+    return os.path.join(SMS_DIR, '%d.pdu' % i)
+
+
+def sms_read(i):
+    with open(sms_path(i)) as f:
+        return f.read().strip()
+
+
+def sms_sync_dir():
+    fd = os.open(SMS_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sms_store(pdu):
+    # on the disk before the network hears that we have it
+    os.makedirs(SMS_DIR, mode=0o700, exist_ok=True)
+    i = max(sms_ids(), default=0) + 1
+    tmp = os.path.join(SMS_DIR, 'new')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(pdu + '\n')
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(tmp, sms_path(i))
+    sms_sync_dir()
+    return i
+
+
+def sms_input(d):
+    # type, message type, index on the SIM (le16, ffff: none), transaction
+    # id, length, PDU
+    if len(d) < 6 or not d[5] or len(d) < 6 + d[5]:
+        log('sms: malformed message, %d bytes' % len(d))
+        return
+    tpid, pdu = d[4], d[6:6 + d[5]].hex()
+    try:
+        # the same PDU, time stamp included: the network missed our report
+        if pdu in sms_recent or any(sms_read(i) == pdu for i in sms_ids()):
+            log('sms: repeat')
+            new = False
+        else:
+            log('sms: stored as %d' % sms_store(pdu))
+            new = True
+    except OSError as e:
+        # not confirmed: the network will try again
+        log('sms: cannot store: %s' % e)
+        return
+    ipc_send(msg_sms_report(tpid))
+    if new:
+        sms_recent.append(pdu)
+        del sms_recent[:-32]
+        for conn in list(sms_watchers):
+            sms_notify(conn)
+
+
+def sms_notify(conn):
+    try:
+        conn.send(b'sms\n', socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+    except BlockingIOError:
+        pass        # it has plenty of unread lines already
+    except OSError:
+        sms_watchers.discard(conn)
+
+
+# Sending, one text at a time: the verdicts carry nothing to match them by.
+#   smsc     asked for the SIM's SMSC address (GET 0x040a)
+#   accept   sent (EXEC 0x0401), the CP confirms with GEN_PHONE_RES 0x8001
+#   verdict  the network answers in a 0x0401 notification
+SMS_STEP_TIMEOUT = {'smsc': 10, 'accept': 10,
+                    'verdict': float(os.environ.get('SMS_TIMEOUT', '120'))}
+sms_queue = []      # [(conn, pdu)], the head is the one being sent
+sms_smsc = b''
+sms_step = None
+sms_seq = 0
+sms_deadline = 0
+
+
+def sms_wait(step, seq):
+    global sms_step, sms_seq, sms_deadline
+    sms_step, sms_seq = step, seq
+    sms_deadline = time.time() + SMS_STEP_TIMEOUT[step]
+
+
+def sms_send_next():
+    if not sms_queue:
+        return
+    pdu = sms_queue[0][1]
+    if pdu[0] == 0:
+        if not sms_smsc:
+            return sms_wait('smsc', ipc_send(bytes([0x04, 0x0a, 0x02])))
+        pdu = sms_smsc + pdu[1:]
+    # SMS_SEND_MSG as rild sends it: type 2, message type 2, 0, length, PDU
+    sms_wait('accept', ipc_send(bytes([0x04, 0x01, 0x01, 2, 2, 0, len(pdu)]) + pdu))
+
+
+def sms_sent(text):
+    global sms_step
+    sms_step = None
+    log('sms: send:', text)
+    reply(sms_queue.pop(0)[0], text)
+    sms_send_next()
+
+
+def sms_send_input(g, i, ty, aseq, d):
+    global sms_smsc
+    if (g, i) == (0x04, 0x0a) and sms_step == 'smsc' and ty == 2:
+        # length and SMSC address, padded with zeroes
+        if not d or not 2 <= d[0] <= 11 or len(d) < 1 + d[0]:
+            return sms_sent('error no SMSC address on the SIM')
+        sms_smsc = d[:1 + d[0]]
+        sms_send_next()
+    elif (g, i) == (0x80, 0x01) and len(d) >= 5 and aseq == sms_seq:
+        code = d[3] | d[4] << 8
+        if d[:2] == b'\x04\x0a' and sms_step == 'smsc' and code != 0x8000:
+            sms_sent('error no SMSC address (%#06x)' % code)
+        elif d[:2] == b'\x04\x01' and sms_step == 'accept':
+            if code == 0x8000:
+                sms_wait('verdict', sms_seq)
+            else:
+                sms_sent('error the modem refused it (%#06x)' % code)
+    elif (g, i) == (0x04, 0x01) and ty == 3 and len(d) >= 4 and sms_step in ('accept', 'verdict'):
+        # type, result (le16: 0x80xx is the RP cause xx of 3GPP TS 24.011), message reference
+        result = d[1] | d[2] << 8
+        if result & 0x8000:
+            sms_sent('error the network refused it (cause %d)' % (result & 0xff))
+        else:
+            sms_sent('ok %d' % d[3])
+
+
+def sms_tick():
+    if sms_step and time.time() > sms_deadline:
+        sms_sent('error no answer from the %s' % ('network' if sms_step == 'verdict' else 'modem'))
+
+
+def sms_delete(ids):
+    for i in ids:
+        try:
+            os.unlink(sms_path(i))
+        except FileNotFoundError:
+            pass
+    if ids and os.path.isdir(SMS_DIR):
+        sms_sync_dir()
+
+
 # ------------------------------------------------------------ IPC input
 def ipc_input(b):
+    global sms_smsc
     if len(b) < 7:
         log('ipc short', b.hex(' '))
         return
     l, ms, a, g, i, ty = struct.unpack('<HBBBBB', b[:7])
     d = b[7:]
+    if (g, i) == (0x04, 0x02):                # a text: its content stays out of the log
+        log('ipc 0402 t%d mseq %d aseq %d: %s ...' % (ty, ms, a, d[:6].hex(' ')))
+        return sms_input(d)
     log('ipc %02x%02x t%d mseq %d aseq %d: %s' % (g, i, ty, ms, a, d[:72].hex(' ')))
+    sms_send_input(g, i, ty, a, d)
     if (g, i) == (0x05, 0x01) and d:          # SIM (PIN) status
+        if d[0] == 0x80:                      # no SIM: the next one has its own SMSC
+            sms_smsc = b''
         state['sim'] = d[0]
     elif (g, i) == (0x01, 0x07) and d:        # phone state
         state['phone'] = d[0]
@@ -368,6 +561,22 @@ def command(conn, line):
             # the voice calls for ModemManager: "<id> <in|out> <state>"
             return reply(conn, '\n'.join('%d %s %s' % (c, state['voice_dir'].get(c, 'out'), st)
                                          for c, st in sorted(state['voice'].items())))
+        elif w == ['sms', 'list']:
+            return reply(conn, '\n'.join('%d %s' % (i, sms_read(i)) for i in sms_ids()))
+        elif w[:2] == ['sms', 'delete']:
+            sms_delete([int(x) for x in w[2:]])
+            return reply(conn, 'ok')
+        elif w[:2] == ['sms', 'send']:
+            pdu = bytes.fromhex(w[2])
+            if not 10 <= len(pdu) <= 176 or len(pdu) < 10 + pdu[0]:
+                raise ValueError('not a PDU')
+            sms_queue.append((conn, pdu))
+            if len(sms_queue) == 1:
+                sms_send_next()
+            return
+        elif w == ['sms', 'watch']:
+            sms_watchers.add(conn)
+            return sms_notify(conn)
         elif w[0] == 'status':
             return reply(conn, 'sim %s phone %s calls %s voice %s' % (
                 None if state['sim'] is None else hex(state['sim']),
@@ -376,6 +585,8 @@ def command(conn, line):
             return reply(conn, 'unknown command')
     except (IndexError, ValueError) as e:
         return reply(conn, 'bad arguments: %s' % e)
+    except OSError as e:
+        return reply(conn, 'failed: %s' % e)
     reply(conn, 'sent mseq %d' % s)
 
 
@@ -396,16 +607,22 @@ while True:
     r, _, _ = select.select([ipc, rfs, rt, srv] + list(clients), [], [], 1)
     if at_queue and time.time() > at_deadline:
         at_done(at_buf.decode(errors='replace') + '\n(timeout)')
+    sms_tick()
     for f in r:
         if f == srv:
             c, _ = srv.accept()
             clients[c] = b''
         elif f in clients:
-            d = f.recv(4096)
+            try:
+                d = f.recv(4096)
+            except OSError:     # it went away with lines unread
+                d = b''
             if not d:
                 del clients[f]
+                sms_watchers.discard(f)
                 # drop its queued AT commands (not the one already sent)
                 at_queue[1:] = [q for q in at_queue[1:] if q[0] != f]
+                sms_queue[1:] = [q for q in sms_queue[1:] if q[0] != f]
                 f.close()
                 continue
             clients[f] += d
