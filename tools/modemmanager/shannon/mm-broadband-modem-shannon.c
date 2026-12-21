@@ -10,31 +10,45 @@
  * direction and mode. The call list comes from the Samsung IPC call status
  * messages instead, through shannond.
  *
+ * Received texts also come over IPC, not through the SIM's storage or
+ * +CMTI. shannond keeps them and confirms them to the network. It also sends
+ * texts: +CMGS gets no answer, and the AT port is dead after it.
+ *
  * Mobile data runs over the Samsung IPC channel (contexts activated with
  * +CGACT are not routed to the rmnet interfaces), see mm-bearer-shannon.c.
  */
 
 #include <config.h>
 
+#include <gio/gio.h>
+#include <gio/gunixsocketaddress.h>
+
 #include "ModemManager.h"
 #include "mm-log-object.h"
 #include "mm-port-serial-at.h"
 #include "mm-iface-modem.h"
+#include "mm-iface-modem-messaging.h"
 #include "mm-iface-modem-voice.h"
 #include "mm-base-call.h"
 #include "mm-bearer-shannon.h"
 #include "mm-shannond.h"
+#include "mm-sms-list.h"
+#include "mm-sms-part-3gpp.h"
+#include "mm-sms-shannon.h"
 #include "mm-modem-helpers.h"
 #include "mm-broadband-modem-shannon.h"
 
 static void iface_modem_init (MMIfaceModemInterface *iface);
 static void iface_modem_voice_init (MMIfaceModemVoiceInterface *iface);
+static void iface_modem_messaging_init (MMIfaceModemMessagingInterface *iface);
 
 G_DEFINE_TYPE_EXTENDED (MMBroadbandModemShannon, mm_broadband_modem_shannon, MM_TYPE_BROADBAND_MODEM, 0,
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
-                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init))
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init)
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_MESSAGING, iface_modem_messaging_init))
 
-static MMIfaceModemInterface *iface_modem_parent;
+static MMIfaceModemInterface          *iface_modem_parent;
+static MMIfaceModemMessagingInterface *iface_modem_messaging_parent;
 
 /*****************************************************************************/
 /* Ports: drop the CP's extra lines */
@@ -292,6 +306,229 @@ voice_create_call (MMIfaceModemVoice *self,
 }
 
 /*****************************************************************************/
+/* Messaging: received texts are with shannond */
+
+#define SMS_WATCH_RETRY_SECS 5
+
+/* shannond "sms list": one "<id> <PDU>" line per text, or per part of one */
+static void
+sms_list_thread (GTask        *task,
+                 gpointer      source,
+                 gpointer      task_data,
+                 GCancellable *cancellable)
+{
+    GError *error = NULL;
+    gchar  *reply;
+
+    reply = mm_shannond_request ("sms list", &error);
+    if (!reply)
+        g_task_return_error (task, error);
+    else
+        g_task_return_pointer (task, reply, g_free);
+}
+
+static void
+sms_list_ready (MMBroadbandModemShannon *self,
+                GAsyncResult            *res,
+                gpointer                 user_data)
+{
+    g_autoptr(MMSmsList)  list = NULL;
+    g_autoptr(GError)     error = NULL;
+    g_autofree gchar     *reply = NULL;
+    g_auto(GStrv)         lines = NULL;
+    guint                 i;
+
+    reply = g_task_propagate_pointer (G_TASK (res), &error);
+    if (!reply) {
+        mm_obj_warn (self, "couldn't list the received texts: %s", error->message);
+        return;
+    }
+    g_object_get (self, MM_IFACE_MODEM_MESSAGING_SMS_LIST, &list, NULL);
+    if (!list)
+        return;
+
+    lines = g_strsplit (reply, "\n", -1);
+    for (i = 0; lines[i]; i++) {
+        g_auto(GStrv)      words = g_strsplit (lines[i], " ", 2);
+        g_autoptr(GError)  part_error = NULL;
+        MMSmsPart         *part;
+        guint64            id;
+
+        if (g_strv_length (words) != 2 ||
+            !g_ascii_string_to_unsigned (words[0], 10, 1, G_MAXUINT - 1, &id, NULL) ||
+            mm_sms_list_has_part (list, MM_SHANNON_SMS_STORAGE, id))
+            continue;
+        part = mm_sms_part_3gpp_new_from_pdu (id, words[1], self, &part_error);
+        if (!part) {
+            mm_obj_warn (self, "couldn't parse received text %u: %s", (guint) id, part_error->message);
+            continue;
+        }
+        mm_iface_modem_messaging_take_part (MM_IFACE_MODEM_MESSAGING (self), part,
+                                            MM_SMS_STATE_RECEIVED, MM_SHANNON_SMS_STORAGE);
+    }
+}
+
+static void
+sms_list_update (MMBroadbandModemShannon *self)
+{
+    GTask *task;
+
+    task = g_task_new (self, NULL, (GAsyncReadyCallback) sms_list_ready, NULL);
+    g_task_run_in_thread (task, sms_list_thread);
+    g_object_unref (task);
+}
+
+/* shannond "sms watch": a line at once and after every new text */
+typedef struct {
+    GWeakRef           modem;
+    GCancellable      *cancellable;
+    GSocketConnection *connection;
+    GDataInputStream  *input;
+} SmsWatch;
+
+static void sms_watch_connect (SmsWatch *watch);
+
+static void
+sms_watch_free (SmsWatch *watch)
+{
+    g_weak_ref_clear (&watch->modem);
+    g_clear_object (&watch->input);
+    g_clear_object (&watch->connection);
+    g_object_unref (watch->cancellable);
+    g_slice_free (SmsWatch, watch);
+}
+
+static gboolean
+sms_watch_retry (SmsWatch *watch)
+{
+    if (g_cancellable_is_cancelled (watch->cancellable))
+        sms_watch_free (watch);
+    else
+        sms_watch_connect (watch);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+sms_watch_lost (SmsWatch     *watch,
+                const GError *error)
+{
+    g_autoptr(MMBroadbandModemShannon) self = NULL;
+
+    self = g_weak_ref_get (&watch->modem);
+    if (!self || g_cancellable_is_cancelled (watch->cancellable)) {
+        sms_watch_free (watch);
+        return;
+    }
+    mm_obj_dbg (self, "not connected to shannond for new texts: %s",
+                error ? error->message : "connection closed");
+    g_clear_object (&watch->input);
+    g_clear_object (&watch->connection);
+    g_timeout_add_seconds (SMS_WATCH_RETRY_SECS, (GSourceFunc) sms_watch_retry, watch);
+}
+
+static void
+sms_watch_line_ready (GDataInputStream *input,
+                      GAsyncResult     *res,
+                      SmsWatch         *watch)
+{
+    g_autoptr(MMBroadbandModemShannon)  self = NULL;
+    g_autoptr(GError)                   error = NULL;
+    g_autofree gchar                   *line = NULL;
+
+    line = g_data_input_stream_read_line_finish (input, res, NULL, &error);
+    self = g_weak_ref_get (&watch->modem);
+    if (!line || !self || g_cancellable_is_cancelled (watch->cancellable)) {
+        sms_watch_lost (watch, error);
+        return;
+    }
+    if (!g_strcmp0 (line, "sms"))
+        sms_list_update (self);
+    g_data_input_stream_read_line_async (input, G_PRIORITY_DEFAULT, watch->cancellable,
+                                         (GAsyncReadyCallback) sms_watch_line_ready, watch);
+}
+
+static void
+sms_watch_connect_ready (GSocketClient *client,
+                         GAsyncResult  *res,
+                         SmsWatch      *watch)
+{
+    static const gchar command[] = "sms watch\n";
+    g_autoptr(GError)  error = NULL;
+
+    watch->connection = g_socket_client_connect_finish (client, res, &error);
+    /* a few bytes on a new local socket: doesn't block */
+    if (!watch->connection ||
+        !g_output_stream_write_all (g_io_stream_get_output_stream (G_IO_STREAM (watch->connection)),
+                                    command, sizeof (command) - 1, NULL,
+                                    watch->cancellable, &error)) {
+        sms_watch_lost (watch, error);
+        return;
+    }
+    watch->input = g_data_input_stream_new (g_io_stream_get_input_stream (G_IO_STREAM (watch->connection)));
+    g_data_input_stream_read_line_async (watch->input, G_PRIORITY_DEFAULT, watch->cancellable,
+                                         (GAsyncReadyCallback) sms_watch_line_ready, watch);
+}
+
+static void
+sms_watch_connect (SmsWatch *watch)
+{
+    g_autoptr(GSocketClient)  client = NULL;
+    g_autoptr(GSocketAddress) address = NULL;
+
+    client = g_socket_client_new ();
+    address = g_unix_socket_address_new (MM_SHANNOND_SOCKET);
+    g_socket_client_connect_async (client, G_SOCKET_CONNECTABLE (address), watch->cancellable,
+                                   (GAsyncReadyCallback) sms_watch_connect_ready, watch);
+}
+
+static void
+sms_watch_stop (MMBroadbandModemShannon *self)
+{
+    if (self->sms_watch)
+        g_cancellable_cancel (self->sms_watch);
+    g_clear_object (&self->sms_watch);
+}
+
+static void
+sms_watch_start (MMBroadbandModemShannon *self)
+{
+    SmsWatch *watch;
+
+    sms_watch_stop (self);
+    self->sms_watch = g_cancellable_new ();
+    watch = g_slice_new0 (SmsWatch);
+    g_weak_ref_init (&watch->modem, self);
+    watch->cancellable = g_object_ref (self->sms_watch);
+    sms_watch_connect (watch);
+}
+
+/* The first line of the watch loads the texts shannond already has, so the
+ * initial list stays the CP's own (the SIM's). */
+static void
+messaging_setup_unsolicited_events (MMIfaceModemMessaging *self,
+                                    GAsyncReadyCallback    callback,
+                                    gpointer               user_data)
+{
+    sms_watch_start (MM_BROADBAND_MODEM_SHANNON (self));
+    iface_modem_messaging_parent->setup_unsolicited_events (self, callback, user_data);
+}
+
+static void
+messaging_cleanup_unsolicited_events (MMIfaceModemMessaging *self,
+                                      GAsyncReadyCallback    callback,
+                                      gpointer               user_data)
+{
+    sms_watch_stop (MM_BROADBAND_MODEM_SHANNON (self));
+    iface_modem_messaging_parent->cleanup_unsolicited_events (self, callback, user_data);
+}
+
+static MMBaseSms *
+messaging_create_sms (MMIfaceModemMessaging *self)
+{
+    return mm_sms_shannon_new (MM_BASE_MODEM (self));
+}
+
+/*****************************************************************************/
 
 MMBroadbandModemShannon *
 mm_broadband_modem_shannon_new (const gchar  *device,
@@ -319,6 +556,13 @@ mm_broadband_modem_shannon_init (MMBroadbandModemShannon *self)
 }
 
 static void
+dispose (GObject *object)
+{
+    sms_watch_stop (MM_BROADBAND_MODEM_SHANNON (object));
+    G_OBJECT_CLASS (mm_broadband_modem_shannon_parent_class)->dispose (object);
+}
+
+static void
 iface_modem_init (MMIfaceModemInterface *iface)
 {
     iface_modem_parent = g_type_interface_peek_parent (iface);
@@ -342,9 +586,21 @@ iface_modem_voice_init (MMIfaceModemVoiceInterface *iface)
 }
 
 static void
+iface_modem_messaging_init (MMIfaceModemMessagingInterface *iface)
+{
+    iface_modem_messaging_parent = g_type_interface_peek_parent (iface);
+
+    iface->setup_unsolicited_events = messaging_setup_unsolicited_events;
+    iface->cleanup_unsolicited_events = messaging_cleanup_unsolicited_events;
+    iface->create_sms = messaging_create_sms;
+}
+
+static void
 mm_broadband_modem_shannon_class_init (MMBroadbandModemShannonClass *klass)
 {
     MMBroadbandModemClass *broadband_modem_class = MM_BROADBAND_MODEM_CLASS (klass);
+
+    G_OBJECT_CLASS (klass)->dispose = dispose;
 
     broadband_modem_class->setup_ports = setup_ports;
     broadband_modem_class->enabling_modem_init = enabling_modem_init;
