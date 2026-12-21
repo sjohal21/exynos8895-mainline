@@ -13,8 +13,14 @@
 #   ipc <hex>               raw IPC message "group index type data..."
 #   radio on|off            IPC_PWR_PHONE_STATE normal / low power
 #   mobiledata on|off       GPRS mobile data setting
-#   pdp define <cid> <apn>  GPRS define PDP context (IPv4)
-#   pdp lte <cid> <apn>     LTE initial attach profile
+#   pdp define <cid> <apn> [<user> <password> [pap|chap]]
+#                           GPRS define PDP context (IPv4); the login is used by
+#                           "pdp up". Percent-encoded, for spaces
+#   pdp lte <cid> <apn> [<user> <password> [pap|chap]]
+#                           LTE initial attach profile. Without this command
+#                           shannond finds one for the SIM by itself, see AUTO_APN
+#   pdp auto <cid> <n>      as "pdp define", with the SIM's n-th settings (from 0),
+#                           see AUTO_APN: "apn <name>", or "none" after the last
 #   pdp up|down <cid>       activate / deactivate the PDP context
 #   dial <number>           voice call (ATD<number>;)
 #   answer                  answer the ringing call (ATA)
@@ -42,11 +48,19 @@
 #
 # This is a test tool, not a RIL: no PIN entry or roaming logic.
 import ctypes, fcntl, os, select, socket, struct, subprocess, sys, time
+import xml.etree.ElementTree
+from urllib.parse import unquote
 
 NV = os.environ.get('NV', '/root/modem/efs/nv_data.bin')
 RADIO = os.environ.get('RADIO')
 SOCK = os.environ.get('SOCK', '/run/shannon.sock')
 SMS_DIR = os.environ.get('SMS_DIR', os.path.join(os.path.dirname(os.path.abspath(NV)), 'sms'))
+# AUTO_APN=0: leave the LTE attach profile to the "pdp lte" command. APN_FILE
+# ("<apn> [<user> <password> [pap|chap]]") goes before the provider database
+AUTO_APN = os.environ.get('AUTO_APN', '1') != '0'
+APN_DB = os.environ.get('APN_DB', '/usr/share/mobile-broadband-provider-info/serviceproviders.xml')
+APN_FILE = os.environ.get('APN_FILE', os.path.join(os.path.dirname(os.path.abspath(NV)), 'apn'))
+APN_RETRY = float(os.environ.get('APN_RETRY', '30'))
 LOG = open(os.environ.get('LOG', '/root/modem/shannond.log'), 'a', buffering=1)
 AT_TIMEOUT = float(os.environ.get('AT_TIMEOUT', '30'))
 # call audio: CP voice path (1 handset, 2 speaker?) and volume, and the
@@ -147,7 +161,7 @@ def ipc_send(body):
     mseq = (mseq + 1) & 0xff or 1
     pkt = struct.pack('<HBB', 4 + len(body), mseq, 0) + body
     os.write(ipc, pkt)
-    if body[:2] == b'\x04\x01':     # a text: its content stays out of the log
+    if body[:2] in (b'\x04\x01', b'\x0d\x04', b'\x0d\x14'):   # texts and logins stay out of the log
         log('ipc <-', pkt[:7].hex(' '), '... %d bytes' % len(pkt))
     else:
         log('ipc <-', pkt[:40].hex(' '))
@@ -173,13 +187,53 @@ def msg_define_pdp(cid, apn):
     return bytes([0x0d, 0x01, 0x03, 1, cid, 2]) + apn.encode().ljust(101, b'\0') + bytes(23)
 
 
-def msg_lte_attach(cid, apn):
+# The RIL has two layouts for a login: 100 bytes each for user and password if
+# the CP knows CFG 0f:3a ("ext_len"), else 32 (the S8's doesn't). Without a
+# login the long one works on either.
+ext_len = None      # not asked yet
+
+
+def login_fields(login):
+    user, password, auth = login
+    n = 100 if ext_len or not user else 32
+    u, p = user.encode(), password.encode()
+    if len(u) > n or len(p) > n:
+        raise ValueError('user or password too long')
+    return u.ljust(n, b'\0'), p.ljust(n, b'\0'), auth
+
+
+def msg_lte_attach(cid, apn, login=('', '', 0)):
+    user, password, auth = login_fields(login)
     return (bytes([0x0d, 0x14, 0x03, 1, cid, 2]) + apn.encode().ljust(101, b'\0') +
-            bytes(23) + bytes(200) + bytes([0, 2, 0]))
+            bytes(23) + user + password + bytes([auth, 2, 0]))
 
 
-def msg_pdp_state(cid, up):
-    return bytes([0x0d, 0x04, 0x03, int(up), cid]) + bytes(244 - 5)
+def msg_pdp_state(cid, up, login=('', '', 0)):
+    if not up or not login[0]:
+        return bytes([0x0d, 0x04, 0x03, int(up), cid]) + bytes(244 - 5)
+    user, password, auth = login_fields(login)
+    # flags (le32): 1 user, 2 password, 0x10 authentication
+    return (bytes([0x0d, 0x04, 0x03, 1, cid]) + struct.pack('<I', 0x13) + user + password +
+            bytes(32) + bytes([auth, 0, 0]))
+
+
+def login_args(w):
+    # [<user> <password> [pap|chap]], percent-encoded
+    if not w:
+        return '', '', 0
+    if len(w) < 2 or len(w) > 3 or w[2:] not in ([], ['pap'], ['chap']):
+        raise ValueError('expected <user> <password> [pap|chap]')
+    return unquote(w[0]), unquote(w[1]), 2 if w[2:] == ['chap'] else 1
+
+
+def apn_arg(x):
+    apn = unquote(x)
+    if not 0 < len(apn.encode()) <= 100:
+        raise ValueError('bad APN')
+    return apn
+
+
+logins = {}         # cid -> login of "pdp define", for "pdp up"
 
 
 def msgs_call_sound():
@@ -205,6 +259,204 @@ def call_audio(on):
     if CALL_AUDIO and os.path.exists(CALL_AUDIO):
         subprocess.Popen(['sh', CALL_AUDIO, 'on' if on else 'off'],
                          stdin=subprocess.DEVNULL, stdout=LOG, stderr=LOG)
+
+
+# ------------------------------------------------------------ LTE attach profile
+# LTE never attaches without one, and the network may refuse a wrong APN. Find
+# the settings for the SIM: APN_FILE, the provider database, then "internet".
+# Resellers share their network's code, so the brand comes from the SIM's
+# service provider name; without a match, the network's own settings go first.
+# The attach tries one after the other while the phone isn't registered, and
+# data ("pdp auto") starts from the one in use.
+auto_apn = AUTO_APN
+auto_step = None    # 'ext_len', 'imsi', 'spn' or 'sent'
+auto_deadline = 0
+auto_apns = []      # [(apn, login)], best first
+auto_pos = 0        # the one in use
+auto_imsi = ''
+auto_good = False   # LTE or data has worked with it
+auto_cids = {}      # cid -> (first, current position) of "pdp auto"
+pdp_failed = {}     # cid -> cause
+reg_status = {}     # domain -> registration status
+
+
+USIM_AID = bytes.fromhex('a0000000871002f230ff018907020000')
+
+
+def msg_sim_read(fid, n):
+    # READ BINARY of a file of the USIM application, as rild sends it
+    return (bytes([0x05, 0x05, 0x02, 0xb0, 0, 16]) + USIM_AID +
+            struct.pack('<HBHH', fid, 2, 0x3f00, 0x7fff) + bytes(6) + bytes([0, 0, 0, 0, n]))
+
+
+def sim_name(d):
+    # EF_SPN: display condition, then 16 characters padded with ff (3GPP TS
+    # 31.102 4.2.12): GSM alphabet (letters and digits as ASCII), or 80 + UCS-2
+    # after the status (90 00) and the length (u8)
+    if len(d) < 4 or d[0] != 0x90:
+        return ''
+    b = d[4:3 + d[2]]
+    if b[:1] == b'\x80':
+        b = b[1:]
+        return b''.join(b[i:i + 2] for i in range(0, len(b) - 1, 2)
+                        if b[i:i + 2] != b'\xff\xff').decode('utf-16-be', 'replace').strip()
+    return ''.join(chr(c) if 32 <= c < 127 else ' ' for c in b.split(b'\xff')[0]).strip()
+
+
+def name_match(sim, provider):
+    # 3 the same, 2 one has a word more ("Vodafone UK"), 1 the same start
+    a, b = (''.join(c.lower() if c.isalnum() else ' ' for c in x).split() for x in (sim, provider))
+    ja, jb = ''.join(a), ''.join(b)
+    if not a or not b:
+        return 0
+    if ja == jb:
+        return 3
+    if set(a) <= set(b) or set(b) <= set(a):
+        return 2
+    return int(min(len(ja), len(jb)) >= 3 and (ja.startswith(jb) or jb.startswith(ja)))
+
+
+def apn_candidates(imsi, name=''):
+    out = []
+    try:
+        with open(APN_FILE) as f:
+            w = f.read().split()
+        out.append((apn_arg(w[0]), login_args(w[1:])))
+    except FileNotFoundError:
+        pass
+    except (OSError, IndexError, ValueError) as e:
+        log('apn: %s: %s' % (APN_FILE, e))
+    found = []
+    try:
+        root = xml.etree.ElementTree.parse(APN_DB).getroot()
+        for code in (imsi[:5], imsi[:6]):       # two or three digits for the network
+            for prov in root.iter('provider'):
+                ids = [(n.get('mcc') or '') + (n.get('mnc') or '') for n in prov.iter('network-id')]
+                if code not in ids:
+                    continue
+                apns = []
+                for a in prov.iter('apn'):
+                    if any(u.get('type') == 'internet' for u in a.iter('usage')):
+                        user = a.findtext('username') or ''
+                        chap = [x.get('method') for x in a.iter('authentication')] == ['chap']
+                        apns.append((a.get('value'), (user, a.findtext('password') or '', 2 if chap else 1)
+                                     if user else ('', '', 0)))
+                # the network's own entry is marked primary in some countries;
+                # elsewhere it is most likely the one with the most codes and APNs
+                score = max([name_match(name, x.text or '') for x in prov.findall('name')], default=0)
+                found.append(((-score, prov.get('primary') != 'true', -len(ids), -len(apns)), apns))
+            if found:
+                break
+    except (OSError, xml.etree.ElementTree.ParseError) as e:
+        log('apn: no provider database: %s' % e)
+    found.sort(key=lambda x: x[0])
+    for k, (_, apns) in enumerate(found):
+        out += apns if k == 0 else apns[:1]
+    out.append(('internet', ('', '', 0)))
+    # an APN may be listed with several logins
+    return [x for i, x in enumerate(out) if x[0] and x not in out[:i]
+            and not (x == out[-1] and any(y[0] == x[0] for y in out[:i]))]
+
+
+def auto_next(step, msg, timeout=5):
+    global auto_step, auto_deadline
+    auto_step, auto_deadline = step, time.time() + timeout
+    if msg:
+        ipc_send(msg)
+
+
+def auto_send():
+    apn, login = auto_apns[auto_pos]
+    log('apn: attach profile %s%s' % (apn, ' with a login' if login[0] else ''))
+    try:
+        auto_next('sent', msg_lte_attach(1, apn, login), APN_RETRY)
+    except ValueError as e:
+        log('apn: %s: %s' % (apn, e))
+        auto_next('sent', None, 0)
+
+
+def auto_lookup(name):
+    global auto_apns, auto_pos, auto_good
+    auto_apns, auto_pos, auto_good = apn_candidates(auto_imsi, name), 0, False
+    log('apn: SIM of %s "%s": %s' % (auto_imsi[:5], name, ', '.join(x[0] for x in auto_apns)))
+    if auto_apn:
+        ipc_send(msg_mobile_data(True))
+        auto_send()
+    else:
+        auto_next('sent', None)
+
+
+def auto_define(cid, n):
+    """the SIM's n-th settings for data, counted from the ones in use"""
+    if n >= len(auto_apns):
+        return 'none'
+    start = auto_cids[cid][0] if n and cid in auto_cids else auto_pos
+    pos = (start + n) % len(auto_apns)
+    auto_cids[cid] = (start, pos)
+    apn, login = auto_apns[pos]
+    ipc_send(msg_define_pdp(cid, apn))
+    logins[cid] = login
+    log('apn: data with %s%s' % (apn, ' and a login' if login[0] else ''))
+    return 'apn ' + apn
+
+
+def auto_input(g, i, d):
+    global ext_len, auto_step, auto_apns, auto_pos, auto_good, auto_imsi
+    if (g, i) == (0x0f, 0x3a) or (g, i) == (0x80, 0x01) and d[:2] == b'\x0f\x3a':
+        ext_len = g == 0x0f
+        if auto_step == 'ext_len':
+            auto_next('imsi', bytes([0x0a, 0x02, 0x02]))
+    elif (g, i) == (0x05, 0x01) and d:
+        if d[0] == 0x80:            # no SIM: the next one may be another network's
+            auto_step, auto_apns = None, []
+            logins.clear()
+            auto_cids.clear()
+        elif d[0] in (0x82, 0x83) and auto_step is None:
+            auto_next('ext_len', bytes([0x0f, 0x3a, 0x02]))
+    elif (g, i) == (0x0a, 0x02) and d and auto_step == 'imsi':
+        imsi = d[1:1 + d[0]].decode(errors='replace')
+        if not imsi.isdigit() or len(imsi) < 6:
+            return
+        auto_imsi = imsi
+        auto_next('spn', msg_sim_read(0x6f46, 17))
+    elif (g, i) == (0x05, 0x05) and auto_step == 'spn':
+        auto_lookup(sim_name(d))
+    elif (g, i) == (0x80, 0x01) and d[:2] == b'\x05\x05' and auto_step == 'spn' and d[3:5] != b'\x00\x80':
+        auto_lookup('')
+    elif (g, i) == (0x08, 0x05) and len(d) >= 3:
+        # access technology; domain 2 = CS, 3 = PS, 1 = both; status 2 = home,
+        # 6 = roaming, 4 = denied, 7 = limited service (others: no network)
+        for dom in (2, 3) if d[1] == 1 else (d[1],):
+            reg_status[dom] = d[2]
+        if d[0] in (0x20, 0x21) and d[2] in (2, 6):
+            auto_good = True
+    elif (g, i) == (0x0d, 0x09) and d and d[0] in auto_cids:
+        auto_pos, auto_good = auto_cids.pop(d[0])[1], True
+    elif (g, i) == (0x0d, 0x10) and len(d) >= 3 and d[1] != 1:
+        # context state: cid (0 for one that didn't come up), 1 = active, cause
+        for cid in [d[0]] if d[0] else list(pdp_failed):
+            pdp_failed[cid] = d[2]
+
+
+def auto_tick():
+    global auto_pos
+    if auto_step is None or time.time() < auto_deadline:
+        return
+    if auto_step == 'sent':
+        st = reg_status.values()
+        # only while a network is there and refuses: not without coverage
+        if (auto_apn and not auto_good and not {2, 6} & set(st) and {4, 7} & set(st) and
+                auto_pos + 1 < len(auto_apns)):
+            auto_pos += 1
+            auto_send()
+        else:
+            auto_next('sent', None, APN_RETRY)
+    elif auto_step == 'ext_len':    # no answer
+        auto_next('imsi', bytes([0x0a, 0x02, 0x02]))
+    elif auto_step == 'spn':
+        auto_lookup('')
+    else:
+        auto_next('imsi', bytes([0x0a, 0x02, 0x02]), APN_RETRY)
 
 
 # ------------------------------------------------------------ received texts
@@ -381,7 +633,11 @@ def ipc_input(b):
     if (g, i) == (0x04, 0x02):                # a text: its content stays out of the log
         log('ipc 0402 t%d mseq %d aseq %d: %s ...' % (ty, ms, a, d[:6].hex(' ')))
         return sms_input(d)
-    log('ipc %02x%02x t%d mseq %d aseq %d: %s' % (g, i, ty, ms, a, d[:72].hex(' ')))
+    if (g, i) == (0x0a, 0x02):                # the IMSI
+        log('ipc 0a02 t%d mseq %d aseq %d: ...' % (ty, ms, a))
+    else:
+        log('ipc %02x%02x t%d mseq %d aseq %d: %s' % (g, i, ty, ms, a, d[:72].hex(' ')))
+    auto_input(g, i, d)
     sms_send_input(g, i, ty, a, d)
     if (g, i) == (0x05, 0x01) and d:          # SIM (PIN) status
         if d[0] == 0x80:                      # no SIM: the next one has its own SMSC
@@ -519,6 +775,7 @@ def reply(conn, text):
 
 
 def command(conn, line):
+    global auto_apn
     w = line.split()
     if not w:
         return reply(conn, '')
@@ -546,15 +803,26 @@ def command(conn, line):
         elif w[0] == 'mobiledata':
             s = ipc_send(msg_mobile_data(w[1] == 'on'))
         elif w[:2] == ['pdp', 'define']:
-            s = ipc_send(msg_define_pdp(int(w[2]), w[3]))
+            login = login_args(w[4:])
+            s = ipc_send(msg_define_pdp(int(w[2]), apn_arg(w[3])))
+            logins[int(w[2])] = login
+            auto_cids.pop(int(w[2]), None)
         elif w[:2] == ['pdp', 'lte']:
-            s = ipc_send(msg_lte_attach(int(w[2]), w[3]))
+            s = ipc_send(msg_lte_attach(int(w[2]), apn_arg(w[3]), login_args(w[4:])))
+            auto_apn = False
+        elif w[:2] == ['pdp', 'auto']:
+            return reply(conn, auto_define(int(w[2]), int(w[3])))
         elif w[:2] == ['pdp', 'info']:
             c = state['calls'].get(int(w[2]))
-            return reply(conn, 'ip %s dns %s' % (c[0], ' '.join(c[1])) if c else 'none')
+            cause = pdp_failed.get(int(w[2]))
+            return reply(conn, 'ip %s dns %s' % (c[0], ' '.join(c[1])) if c else
+                         'none' if cause is None else 'failed %d' % cause)
         elif w[0] == 'pdp' and w[1] in ('up', 'down'):
             cid = int(w[2])
-            s = ipc_send(msg_pdp_state(cid, w[1] == 'up'))
+            pdp_failed.pop(cid, None)
+            if w[1] == 'up':
+                pdp_failed[cid] = None      # waiting
+            s = ipc_send(msg_pdp_state(cid, w[1] == 'up', logins.get(cid, ('', '', 0))))
             if w[1] == 'down' and state['calls'].pop(cid, None):
                 subprocess.run(['ip', 'addr', 'flush', 'dev', 'rmnet%d' % (cid - 1)])
         elif w[0] == 'calls':
@@ -608,6 +876,7 @@ while True:
     if at_queue and time.time() > at_deadline:
         at_done(at_buf.decode(errors='replace') + '\n(timeout)')
     sms_tick()
+    auto_tick()
     for f in r:
         if f == srv:
             c, _ = srv.accept()

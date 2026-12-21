@@ -20,6 +20,8 @@
 
 #define SHANNON_CID      1      /* the LTE default bearer, set up by shannond */
 #define CONNECT_TIMEOUT  30     /* seconds for the CP's IP configuration */
+#define AUTO_TRIES       4      /* settings tried for a connection without an APN */
+#define AUTO_TIMEOUT     20     /* seconds for each, all within a D-Bus call */
 
 G_DEFINE_TYPE (MMBearerShannon, mm_bearer_shannon, MM_TYPE_BASE_BEARER)
 
@@ -62,64 +64,94 @@ shannond_pdp_info (guint cid, GError **error)
     return ip;
 }
 
+/* Activate the context and wait for its IP configuration; NULL without @error:
+ * the network refused it, or nothing came */
+static ShannonIpConfig *
+shannond_pdp_up (GCancellable  *cancellable,
+                 guint          timeout,
+                 GError       **error)
+{
+    g_autofree gchar *command = g_strdup_printf ("pdp up %u", SHANNON_CID);
+    g_autofree gchar *info = g_strdup_printf ("pdp info %u", SHANNON_CID);
+    g_autofree gchar *reply = NULL;
+    gint64            deadline;
+
+    reply = mm_shannond_request (command, error);
+    if (!reply)
+        return NULL;
+
+    deadline = g_get_monotonic_time () + timeout * G_USEC_PER_SEC;
+    while (g_get_monotonic_time () < deadline) {
+        g_autofree gchar *state = NULL;
+
+        if (g_cancellable_set_error_if_cancelled (cancellable, error))
+            return NULL;
+        state = mm_shannond_request (info, error);
+        if (!state)
+            return NULL;
+        if (g_str_has_prefix (state, "failed"))
+            return NULL;
+        if (g_str_has_prefix (state, "ip "))
+            return shannond_pdp_info (SHANNON_CID, error);
+        g_usleep (G_USEC_PER_SEC / 2);
+    }
+    return NULL;
+}
+
 static void
 connect_thread (GTask        *task,
                 gpointer      source,
                 gpointer      task_data,
                 GCancellable *cancellable)
 {
-    const gchar     *apn = task_data;
-    g_autofree gchar *reply = NULL;
-    g_autofree gchar *command = NULL;
+    const gchar     *profile = task_data;
     ShannonIpConfig *ip;
     GError          *error = NULL;
-    gint64           deadline;
+    guint            n;
 
-    if (apn && apn[0]) {
-        command = g_strdup_printf ("pdp define %u %s", SHANNON_CID, apn);
+    /* Without an APN shannond knows settings for the SIM, maybe several */
+    for (n = 0; n < (profile ? 1 : AUTO_TRIES); n++) {
+        g_autofree gchar *command = NULL;
+        g_autofree gchar *down = NULL;
+        g_autofree gchar *reply = NULL;
+
+        command = profile ? g_strdup_printf ("pdp define %u %s", SHANNON_CID, profile) :
+                            g_strdup_printf ("pdp auto %u %u", SHANNON_CID, n);
         reply = mm_shannond_request (command, &error);
         if (!reply) {
             g_task_return_error (task, error);
             return;
         }
-        g_clear_pointer (&reply, g_free);
-        g_clear_pointer (&command, g_free);
-    }
-
-    /* already up (e.g. brought up by shannond itself)? */
-    ip = shannond_pdp_info (SHANNON_CID, NULL);
-    if (ip) {
-        g_task_return_pointer (task, ip, (GDestroyNotify) shannon_ip_config_free);
-        return;
-    }
-
-    command = g_strdup_printf ("pdp up %u", SHANNON_CID);
-    reply = mm_shannond_request (command, &error);
-    if (!reply) {
-        g_task_return_error (task, error);
-        return;
-    }
-
-    deadline = g_get_monotonic_time () + CONNECT_TIMEOUT * G_USEC_PER_SEC;
-    while (g_get_monotonic_time () < deadline) {
-        if (g_cancellable_is_cancelled (cancellable)) {
-            g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
-                                     "connection cancelled");
+        if (g_str_has_prefix (reply, "bad arguments")) {
+            g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_INVALID_ARGS,
+                                     "shannond refused the APN or the login");
             return;
         }
-        ip = shannond_pdp_info (SHANNON_CID, &error);
-        if (error) {
-            g_task_return_error (task, error);
-            return;
-        }
+        if (!profile && !g_str_has_prefix (reply, "apn "))
+            break;
+
+        /* already up (e.g. brought up by shannond itself)? */
+        ip = n ? NULL : shannond_pdp_info (SHANNON_CID, NULL);
+        if (!ip)
+            ip = shannond_pdp_up (cancellable, profile ? CONNECT_TIMEOUT : AUTO_TIMEOUT, &error);
         if (ip) {
             g_task_return_pointer (task, ip, (GDestroyNotify) shannon_ip_config_free);
             return;
         }
-        g_usleep (G_USEC_PER_SEC / 2);
+        if (error) {
+            g_task_return_error (task, error);
+            return;
+        }
+        if (!profile) {
+            g_autofree gchar *done = NULL;
+
+            down = g_strdup_printf ("pdp down %u", SHANNON_CID);
+            done = mm_shannond_request (down, NULL);
+        }
     }
     g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_TIMEOUT,
-                             "no IP configuration from the CP for context %u", SHANNON_CID);
+                             "no IP configuration from the CP for context %u%s", SHANNON_CID,
+                             profile ? "" : n ? " with the SIM's settings" : ": no settings for the SIM, set an APN");
 }
 
 static void
@@ -194,6 +226,32 @@ connect_thread_ready (MMBearerShannon *self,
     g_object_unref (task);
 }
 
+/* "<apn> [<user> <password> pap|chap]" for shannond, percent-encoded */
+static gchar *
+shannond_profile (MMBearerProperties *config)
+{
+    const gchar      *apn = config ? mm_bearer_properties_get_apn (config) : NULL;
+    const gchar      *user = config ? mm_bearer_properties_get_user (config) : NULL;
+    const gchar      *password = config ? mm_bearer_properties_get_password (config) : NULL;
+    MMBearerAllowedAuth auth;
+    g_autofree gchar *apn_esc = NULL;
+    g_autofree gchar *user_esc = NULL;
+    g_autofree gchar *password_esc = NULL;
+
+    if (!apn || !apn[0])
+        return NULL;
+    apn_esc = g_uri_escape_string (apn, NULL, FALSE);
+    /* shannond splits at spaces: no login without both */
+    if (!user || !user[0] || !password || !password[0])
+        return g_steal_pointer (&apn_esc);
+    user_esc = g_uri_escape_string (user, NULL, FALSE);
+    password_esc = g_uri_escape_string (password, NULL, FALSE);
+    auth = mm_bearer_properties_get_allowed_auth (config);
+    return g_strdup_printf ("%s %s %s %s", apn_esc, user_esc, password_esc,
+                            (auth & MM_BEARER_ALLOWED_AUTH_CHAP) && !(auth & MM_BEARER_ALLOWED_AUTH_PAP) ?
+                            "chap" : "pap");
+}
+
 static void
 _connect (MMBaseBearer        *self,
           GCancellable        *cancellable,
@@ -208,9 +266,7 @@ _connect (MMBaseBearer        *self,
     config = mm_base_bearer_peek_config (self);
 
     thread = g_task_new (self, cancellable, (GAsyncReadyCallback) connect_thread_ready, task);
-    g_task_set_task_data (thread,
-                          g_strdup (config ? mm_bearer_properties_get_apn (config) : NULL),
-                          g_free);
+    g_task_set_task_data (thread, shannond_profile (config), g_free);
     g_task_run_in_thread (thread, connect_thread);
     g_object_unref (thread);
 }
