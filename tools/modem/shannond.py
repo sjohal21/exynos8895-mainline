@@ -11,7 +11,15 @@
 #
 #   at <command>            AT command, returns the response
 #   ipc <hex>               raw IPC message "group index type data..."
-#   radio on|off            IPC_PWR_PHONE_STATE normal / low power
+#   radio                   the radio's state: "on", "low" or "unknown"
+#   radio on|off            IPC_PWR_PHONE_STATE normal / low power. Replies once the
+#                           CP has done it: "ok" or "error ..."
+#   signal                  signal quality in percent, "none" if not known
+#   ussd new|reply <text>   send a USSD code, or an answer in an open session.
+#                           Replies with the network's answer: "<m> <text in hex
+#                           UTF-8>", m as in 3GPP TS 27.007 +CUSD (1: it expects a
+#                           reply), or "error ..."
+#   ussd cancel             end the USSD session
 #   mobiledata on|off       GPRS mobile data setting
 #   pdp define <cid> <apn> [<user> <password> [pap|chap]]
 #                           GPRS define PDP context (IPv4); the login is used by
@@ -68,6 +76,8 @@ AT_TIMEOUT = float(os.environ.get('AT_TIMEOUT', '30'))
 CALL_PATH = int(os.environ.get('CALL_PATH', '1'))
 CALL_VOLUME = int(os.environ.get('CALL_VOLUME', '5'))
 CALL_AUDIO = os.environ.get('CALL_AUDIO', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'call-audio.sh'))
+# the display's DPMS state, to tell the CP when the screen is off (empty: don't)
+SCREEN = os.environ.get('SCREEN', '/sys/class/drm/card0-DSI-1/dpms')
 t0 = time.time()
 state = {'sim': None, 'phone': None, 'calls': {}, 'voice': {}, 'voice_dir': {}, 'clip': None}
 # IPC call status values (libsamsung-ipc names; 1, 3 and 4 seen so far)
@@ -161,7 +171,7 @@ def ipc_send(body):
     mseq = (mseq + 1) & 0xff or 1
     pkt = struct.pack('<HBB', 4 + len(body), mseq, 0) + body
     os.write(ipc, pkt)
-    if body[:2] in (b'\x04\x01', b'\x0d\x04', b'\x0d\x14'):   # texts and logins stay out of the log
+    if body[:2] in (b'\x04\x01', b'\x0c\x08', b'\x0d\x04', b'\x0d\x14'):   # texts and logins stay out of the log
         log('ipc <-', pkt[:7].hex(' '), '... %d bytes' % len(pkt))
     else:
         log('ipc <-', pkt[:40].hex(' '))
@@ -171,6 +181,20 @@ def ipc_send(body):
 # ------------------------------------------------------------ IPC builders
 def msg_phone_state(on):
     return bytes([0x01, 0x07, 0x01]) + struct.pack('<H', 0x0202 if on else 0x0001)
+
+
+def msg_screen(on):
+    # an event: with the screen off the CP reports less
+    return bytes([0x0a, 0x0f, 0x05, int(on)])
+
+
+def msg_ussd(status, text=''):
+    # status 1 new, 2 reply, 3 cancel; DCS 0x0f (GSM 7 bit), length, packed text
+    data = gsm7_pack(text)
+    if len(data) > 182:
+        raise ValueError('text too long')
+    head = bytes([status, 0x0f, len(data)]) if status != 3 else bytes([3, 0, 0])
+    return bytes([0x0c, 0x08, 0x01]) + (head + data).ljust(185, b'\0')
 
 
 def msg_sms_report(tpid):
@@ -542,6 +566,148 @@ def sms_notify(conn):
         sms_watchers.discard(conn)
 
 
+# ------------------------------------------------------------ radio, screen, signal
+radio_wait = None       # (conn, wanted phone state, mseq, deadline)
+screen = None
+last_signal = None
+
+
+def radio_set(conn, on):
+    global radio_wait
+    want = 2 if on else 1
+    if radio_wait:
+        return reply(conn, 'error busy')
+    if state['phone'] == want:
+        return reply(conn, 'ok')        # the CP refuses the state it is in (0x8005)
+    # going to low power takes about 5 s: it leaves the network first
+    radio_wait = (conn, want, ipc_send(msg_phone_state(on)), time.time() + 20)
+
+
+def radio_done(text):
+    global radio_wait
+    conn, radio_wait = radio_wait[0], None
+    log('radio:', text)
+    reply(conn, text)
+
+
+def radio_input(g, i, ty, aseq, d):
+    if not radio_wait:
+        return
+    if (g, i) == (0x01, 0x07) and d and d[0] == radio_wait[1]:
+        radio_done('ok')
+    elif (g, i) == (0x80, 0x01) and len(d) >= 5 and aseq == radio_wait[2] and d[:2] == b'\x01\x07':
+        code = d[3] | d[4] << 8
+        if code != 0x8000:
+            radio_done('error the modem refused it (%#06x)' % code)
+
+
+def screen_tick():
+    global screen
+    if not SCREEN or not boot or state['phone'] is None:
+        return
+    try:
+        with open(SCREEN) as f:
+            on = f.read().strip() == 'On'
+    except OSError:
+        return
+    if on != screen:
+        screen = on
+        ipc_send(msg_screen(on))
+
+
+def signal_percent(d):
+    # 0706: [1] GSM signal as in +CSQ, [4] LTE RSRP in -dBm; 99 and 0: not in use
+    if len(d) < 5:
+        return None
+    if d[4] not in (0, 99, 255):
+        return max(0, min(100, (120 - d[4]) * 100 // 40))       # -120 to -80 dBm
+    if d[1] <= 31:
+        return d[1] * 100 // 31
+    return None
+
+
+# ------------------------------------------------------------ USSD
+GSM7 = ('@\u00a3$\u00a5\u00e8\u00e9\u00f9\u00ec\u00f2\u00c7\n\u00d8\u00f8\r\u00c5\u00e5'
+        '\u0394_\u03a6\u0393\u039b\u03a9\u03a0\u03a8\u03a3\u0398\u039e\x1b\u00c6\u00e6\u00df\u00c9'
+        ' !"#\u00a4%&\'()*+,-./0123456789:;<=>?\u00a1ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+        '\u00c4\u00d6\u00d1\u00dc\u00a7\u00bfabcdefghijklmnopqrstuvwxyz\u00e4\u00f6\u00f1\u00fc\u00e0')
+GSM7_EXT = {0x0a: '\f', 0x14: '^', 0x28: '{', 0x29: '}', 0x2f: '\\', 0x3c: '[', 0x3d: '~',
+            0x3e: ']', 0x40: '|', 0x65: '\u20ac'}
+ussd_wait = None        # (conn, mseq, deadline)
+
+
+def gsm7_pack(text):
+    codes = []
+    for c in text:
+        if c not in GSM7 or c == '\x1b':
+            raise ValueError('a character USSD does not have')
+        codes.append(GSM7.index(c))
+    if len(codes) % 8 == 7:
+        codes.append(0x0d)      # else the padding reads as an @ (3GPP TS 23.038)
+    n = 0
+    for k, c in enumerate(codes):
+        n |= c << (7 * k)
+    return n.to_bytes((7 * len(codes) + 7) // 8, 'little')
+
+
+def gsm7_unpack(data):
+    n = int.from_bytes(data, 'little')
+    codes = [n >> (7 * k) & 0x7f for k in range(len(data) * 8 // 7)]
+    if len(data) % 7 == 0 and codes and codes[-1] in (0, 0x0d):
+        codes.pop()             # padding
+    out, esc = '', False
+    for c in codes:
+        if esc:
+            out, esc = out + GSM7_EXT.get(c, GSM7[c]), False
+        elif c == 0x1b:
+            esc = True
+        else:
+            out += GSM7[c]
+    return out
+
+
+def ussd_text(dcs, data):
+    if dcs == 0x11 or dcs & 0xec == 0x48 or dcs & 0xfc == 0x48:
+        if dcs == 0x11:
+            data = data[2:]     # the language, two packed letters
+        return data.decode('utf-16-be', errors='replace')
+    if dcs & 0xec == 0x44 or dcs & 0xf4 == 0xf4:
+        return data.decode('latin-1')
+    text = gsm7_unpack(data)
+    return text[3:] if dcs == 0x10 else text    # the language and a CR
+
+
+def ussd_done(text):
+    global ussd_wait
+    conn, ussd_wait = ussd_wait[0], None
+    log('ussd:', text.split()[0], '...')
+    reply(conn, text)
+
+
+def ussd_input(g, i, ty, aseq, d):
+    if (g, i) == (0x0c, 0x08) and ty != 2 and len(d) >= 3:
+        # status (+CUSD's m plus 1), DCS, length, text
+        text = ussd_text(d[1], d[3:3 + d[2]])
+        if ussd_wait:
+            ussd_done('%d %s' % (max(d[0] - 1, 0), text.encode().hex() or '-'))
+        else:
+            log('ussd: one from the network, nobody asked: dropped')
+    elif ussd_wait and (g, i) == (0x80, 0x01) and len(d) >= 5 and aseq == ussd_wait[1] and d[:2] == b'\x0c\x08':
+        code = d[3] | d[4] << 8
+        if code != 0x8000:
+            # 0x81xx: the error the network gave (3GPP TS 24.080; 36 for a code it doesn't know)
+            ussd_done('error the network refused it (error %d)' % (code & 0xff) if code >> 8 == 0x81 else
+                      'error the modem refused it (%#06x)' % code)
+
+
+def status_tick():
+    if radio_wait and time.time() > radio_wait[3]:
+        radio_done('error no answer from the modem')
+    if ussd_wait and time.time() > ussd_wait[2]:
+        ussd_done('error no answer from the network')
+    screen_tick()
+
+
 # Sending, one text at a time: the verdicts carry nothing to match them by.
 #   smsc     asked for the SIM's SMSC address (GET 0x040a)
 #   accept   sent (EXEC 0x0401), the CP confirms with GEN_PHONE_RES 0x8001
@@ -624,7 +790,7 @@ def sms_delete(ids):
 
 # ------------------------------------------------------------ IPC input
 def ipc_input(b):
-    global sms_smsc
+    global sms_smsc, last_signal
     if len(b) < 7:
         log('ipc short', b.hex(' '))
         return
@@ -633,18 +799,21 @@ def ipc_input(b):
     if (g, i) == (0x04, 0x02):                # a text: its content stays out of the log
         log('ipc 0402 t%d mseq %d aseq %d: %s ...' % (ty, ms, a, d[:6].hex(' ')))
         return sms_input(d)
-    if (g, i) == (0x0a, 0x02):                # the IMSI
-        log('ipc 0a02 t%d mseq %d aseq %d: ...' % (ty, ms, a))
+    if (g, i) in ((0x0a, 0x02), (0x0c, 0x08)):      # the IMSI, USSD (balances)
+        log('ipc %02x%02x t%d mseq %d aseq %d: ...' % (g, i, ty, ms, a))
     else:
         log('ipc %02x%02x t%d mseq %d aseq %d: %s' % (g, i, ty, ms, a, d[:72].hex(' ')))
     auto_input(g, i, d)
     sms_send_input(g, i, ty, a, d)
+    ussd_input(g, i, ty, a, d)
     if (g, i) == (0x05, 0x01) and d:          # SIM (PIN) status
         if d[0] == 0x80:                      # no SIM: the next one has its own SMSC
             sms_smsc = b''
         state['sim'] = d[0]
     elif (g, i) == (0x01, 0x07) and d:        # phone state
         state['phone'] = d[0]
+    elif (g, i) == (0x07, 0x06):              # signal
+        last_signal = signal_percent(d)
     elif (g, i) == (0x02, 0x05) and len(d) >= 4:    # voice call status
         # type, call id, ?, status, ?, end cause
         cid, st = d[1], CALL_STATES.get(d[3], 'state %d' % d[3])
@@ -679,6 +848,7 @@ def ipc_input(b):
         subprocess.run(['ip', 'link', 'set', dev, 'up'])
         with open('/run/shannon-%s.dns' % dev, 'w') as f:
             f.write(''.join('nameserver %s\n' % x for x in dns))
+    radio_input(g, i, ty, a, d)
 
 
 # ------------------------------------------------------------ RFS
@@ -775,7 +945,7 @@ def reply(conn, text):
 
 
 def command(conn, line):
-    global auto_apn
+    global auto_apn, ussd_wait
     w = line.split()
     if not w:
         return reply(conn, '')
@@ -798,8 +968,22 @@ def command(conn, line):
     try:
         if w[0] == 'ipc':
             s = ipc_send(bytes.fromhex(line[4:]))
-        elif w[0] == 'radio':
-            s = ipc_send(msg_phone_state(w[1] == 'on'))
+        elif w == ['radio']:
+            return reply(conn, {1: 'low', 2: 'on'}.get(state['phone'], 'unknown'))
+        elif w in (['radio', 'on'], ['radio', 'off']):
+            return radio_set(conn, w[1] == 'on')
+        elif w == ['signal']:
+            return reply(conn, 'none' if last_signal is None else str(last_signal))
+        elif w == ['ussd', 'cancel']:
+            s = ipc_send(msg_ussd(3))
+            if ussd_wait:
+                ussd_done('error cancelled')
+        elif w[0] == 'ussd' and w[1] in ('new', 'reply'):
+            if ussd_wait:
+                return reply(conn, 'error busy')
+            text = line.split(None, 2)[2]
+            ussd_wait = (conn, ipc_send(msg_ussd(1 if w[1] == 'new' else 2, text)), time.time() + 60)
+            return
         elif w[0] == 'mobiledata':
             s = ipc_send(msg_mobile_data(w[1] == 'on'))
         elif w[:2] == ['pdp', 'define']:
@@ -858,6 +1042,13 @@ def command(conn, line):
     reply(conn, 'sent mseq %d' % s)
 
 
+def cp_hung_up(fd):
+    """True when the driver reports a hangup on this channel (the CP crashed)."""
+    p = select.poll()
+    p.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    return any(ev & (select.POLLHUP | select.POLLERR) for _, ev in p.poll(0))
+
+
 # ------------------------------------------------------------ main loop
 try:
     os.unlink(SOCK)
@@ -876,6 +1067,7 @@ while True:
     if at_queue and time.time() > at_deadline:
         at_done(at_buf.decode(errors='replace') + '\n(timeout)')
     sms_tick()
+    status_tick()
     auto_tick()
     for f in r:
         if f == srv:
@@ -901,6 +1093,13 @@ while True:
         else:
             b = os.read(f, 65536)
             if not b:
+                if f in (ipc, rfs) and cp_hung_up(f):
+                    # The driver hangs the channels up when the CP crashes
+                    # (CRASH_EXIT, CRASH_RESET, its watchdog). Nothing here can
+                    # bring it back: exit, and systemd restarts the service,
+                    # which reloads the driver and boots the CP again.
+                    log('CP went away (channel hung up): exiting for a restart')
+                    sys.exit(1)
                 continue
             if f == ipc:
                 ipc_input(b)

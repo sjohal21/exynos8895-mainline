@@ -36,16 +36,19 @@
 #include "mm-sms-part-3gpp.h"
 #include "mm-sms-shannon.h"
 #include "mm-modem-helpers.h"
+#include "mm-iface-modem-3gpp-ussd.h"
 #include "mm-broadband-modem-shannon.h"
 
 static void iface_modem_init (MMIfaceModemInterface *iface);
 static void iface_modem_voice_init (MMIfaceModemVoiceInterface *iface);
 static void iface_modem_messaging_init (MMIfaceModemMessagingInterface *iface);
+static void iface_modem_3gpp_ussd_init (MMIfaceModem3gppUssdInterface *iface);
 
 G_DEFINE_TYPE_EXTENDED (MMBroadbandModemShannon, mm_broadband_modem_shannon, MM_TYPE_BROADBAND_MODEM, 0,
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init)
-                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_MESSAGING, iface_modem_messaging_init))
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_MESSAGING, iface_modem_messaging_init)
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP_USSD, iface_modem_3gpp_ussd_init))
 
 static MMIfaceModemInterface          *iface_modem_parent;
 static MMIfaceModemMessagingInterface *iface_modem_messaging_parent;
@@ -185,6 +188,335 @@ create_bearer (MMIfaceModem        *self,
                            mm_bearer_shannon_new (MM_BASE_MODEM (self), properties),
                            g_object_unref);
     g_object_unref (task);
+}
+
+/*****************************************************************************/
+/* One request to shannond, in a thread: its reply, or an error */
+
+typedef struct {
+    gchar *command;
+    guint  timeout_secs;
+} ShannondRequest;
+
+static void
+shannond_request_free (ShannondRequest *request)
+{
+    g_free (request->command);
+    g_slice_free (ShannondRequest, request);
+}
+
+static void
+shannond_request_thread (GTask        *task,
+                         gpointer      source_object,
+                         gpointer      task_data,
+                         GCancellable *cancellable)
+{
+    ShannondRequest *request = task_data;
+    GError          *error = NULL;
+    gchar           *reply;
+
+    reply = mm_shannond_request_full (request->command, request->timeout_secs, &error);
+    if (!reply) {
+        g_task_return_error (task, error);
+        return;
+    }
+    if (g_str_has_prefix (reply, "error ") || g_str_has_prefix (reply, "failed: ") ||
+        g_str_has_prefix (reply, "bad arguments") || g_str_equal (reply, "unknown command")) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                 "shannond: %s", reply);
+        g_free (reply);
+        return;
+    }
+    g_task_return_pointer (task, reply, g_free);
+}
+
+static void
+shannond_request_async (gpointer             self,
+                        gchar               *command, /* taken */
+                        guint                timeout_secs,
+                        GAsyncReadyCallback  callback,
+                        gpointer             user_data)
+{
+    ShannondRequest *request;
+    GTask           *task;
+
+    request = g_slice_new (ShannondRequest);
+    request->command = command;
+    request->timeout_secs = timeout_secs;
+
+    task = g_task_new (self, NULL, callback, user_data);
+    g_task_set_task_data (task, request, (GDestroyNotify) shannond_request_free);
+    g_task_run_in_thread (task, shannond_request_thread);
+    g_object_unref (task);
+}
+
+static gchar *
+shannond_request_finish (GAsyncResult  *res,
+                         GError       **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+/*****************************************************************************/
+/* Power state: the CP's phone state (over IPC). +CFUN alone starts only a part
+ * of the CP, which then stays in low power for the rest of it. */
+
+static MMModemPowerState
+load_power_state_finish (MMIfaceModem  *self,
+                         GAsyncResult  *res,
+                         GError       **error)
+{
+    g_autofree gchar *reply = NULL;
+
+    reply = shannond_request_finish (res, error);
+    if (!g_strcmp0 (reply, "on"))
+        return MM_MODEM_POWER_STATE_ON;
+    if (!g_strcmp0 (reply, "low"))
+        return MM_MODEM_POWER_STATE_LOW;
+    if (reply)
+        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                     "radio state not known yet");
+    return MM_MODEM_POWER_STATE_UNKNOWN;
+}
+
+static void
+load_power_state (MMIfaceModem        *self,
+                  GAsyncReadyCallback  callback,
+                  gpointer             user_data)
+{
+    shannond_request_async (self, g_strdup ("radio"), 10, callback, user_data);
+}
+
+static gboolean
+modem_power_down_finish (MMIfaceModem  *self,
+                         GAsyncResult  *res,
+                         GError       **error)
+{
+    g_autofree gchar *reply = NULL;
+
+    reply = shannond_request_finish (res, error);
+    return !!reply;
+}
+
+static void
+modem_power_down (MMIfaceModem        *self,
+                  GAsyncReadyCallback  callback,
+                  gpointer             user_data)
+{
+    /* it leaves the network first, about 5 s */
+    shannond_request_async (self, g_strdup ("radio off"), 25, callback, user_data);
+}
+
+static gboolean
+modem_power_up_finish (MMIfaceModem  *self,
+                       GAsyncResult  *res,
+                       GError       **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+parent_power_up_ready (MMIfaceModem *self,
+                       GAsyncResult *res,
+                       GTask        *task)
+{
+    GError *error = NULL;
+
+    if (!iface_modem_parent->modem_power_up_finish (self, res, &error))
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+radio_on_ready (MMIfaceModem *self,
+                GAsyncResult *res,
+                GTask        *task)
+{
+    g_autofree gchar *reply = NULL;
+    GError           *error = NULL;
+
+    reply = shannond_request_finish (res, &error);
+    if (!reply) {
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+    /* +CFUN=1 sticks only in the normal phone state */
+    iface_modem_parent->modem_power_up (self,
+                                        (GAsyncReadyCallback) parent_power_up_ready,
+                                        task);
+}
+
+static void
+modem_power_up (MMIfaceModem        *self,
+                GAsyncReadyCallback  callback,
+                gpointer             user_data)
+{
+    shannond_request_async (self, g_strdup ("radio on"), 25,
+                            (GAsyncReadyCallback) radio_on_ready,
+                            g_task_new (self, NULL, callback, user_data));
+}
+
+/*****************************************************************************/
+/* Signal quality: from the CP's notifications, +CSQ only knows 2G */
+
+static guint
+load_signal_quality_finish (MMIfaceModem  *self,
+                            GAsyncResult  *res,
+                            GError       **error)
+{
+    g_autofree gchar *reply = NULL;
+    guint             quality;
+
+    reply = shannond_request_finish (res, error);
+    if (!reply)
+        return 0;
+    if (!mm_get_uint_from_str (reply, &quality)) {
+        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                     "signal quality not known");
+        return 0;
+    }
+    return MIN (quality, 100);
+}
+
+static void
+load_signal_quality (MMIfaceModem        *self,
+                     GAsyncReadyCallback  callback,
+                     gpointer             user_data)
+{
+    shannond_request_async (self, g_strdup ("signal"), 10, callback, user_data);
+}
+
+/*****************************************************************************/
+/* USSD: over IPC, the CP doesn't answer +CUSD */
+
+static gboolean
+ussd_true_finish (MMIfaceModem3gppUssd  *self,
+                  GAsyncResult          *res,
+                  GError               **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+ussd_true (MMIfaceModem3gppUssd *self,
+           GAsyncReadyCallback   callback,
+           gpointer              user_data)
+{
+    GTask *task;
+
+    task = g_task_new (self, NULL, callback, user_data);
+    g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static gchar *
+ussd_send_finish (MMIfaceModem3gppUssd  *self,
+                  GAsyncResult          *res,
+                  GError               **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+static void
+ussd_send_ready (MMIfaceModem3gppUssd *self,
+                 GAsyncResult         *res,
+                 GTask                *task)
+{
+    MMModem3gppUssdSessionState  state = MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE;
+    g_autofree gchar            *reply = NULL;
+    g_autoptr(GByteArray)        bytes = NULL;
+    GError                      *error = NULL;
+    const gchar                 *hex;
+
+    /* "<m> <text in hex UTF-8>", or "-" for no text */
+    reply = shannond_request_finish (res, &error);
+    if (reply) {
+        hex = strchr (reply, ' ');
+        hex = hex ? hex + 1 : "-";
+        bytes = g_byte_array_new ();
+        if (!g_str_equal (hex, "-")) {
+            guint8 *data;
+            gsize   len = 0;
+
+            data = mm_utils_hexstr2bin (hex, -1, &len, &error);
+            if (data)
+                g_byte_array_append (bytes, data, len);
+            g_free (data);
+        }
+    }
+    if (!error) {
+        switch (g_ascii_strtoull (reply, NULL, 10)) {
+        case 0:
+        case 2:
+            break;
+        case 1:
+            state = MM_MODEM_3GPP_USSD_SESSION_STATE_USER_RESPONSE;
+            break;
+        case 4:
+            error = g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                 "operation not supported by the network");
+            break;
+        default:
+            error = g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                 "USSD session ended (%c)", reply[0]);
+            break;
+        }
+    }
+
+    mm_iface_modem_3gpp_ussd_update_state (self, state);
+    if (error)
+        g_task_return_error (task, error);
+    else
+        g_task_return_pointer (task, g_strndup ((const gchar *) bytes->data, bytes->len), g_free);
+    g_object_unref (task);
+}
+
+static void
+ussd_send (MMIfaceModem3gppUssd *self,
+           const gchar          *command,
+           GAsyncReadyCallback   callback,
+           gpointer              user_data)
+{
+    gboolean  answer;
+    GTask    *task;
+
+    task = g_task_new (self, NULL, callback, user_data);
+    if (strpbrk (command, "\r\n")) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_INVALID_ARGS,
+                                 "line break in a USSD command");
+        g_object_unref (task);
+        return;
+    }
+    answer = (mm_iface_modem_3gpp_ussd_get_state (self) ==
+              MM_MODEM_3GPP_USSD_SESSION_STATE_USER_RESPONSE);
+    mm_iface_modem_3gpp_ussd_update_state (self, MM_MODEM_3GPP_USSD_SESSION_STATE_ACTIVE);
+    /* shannond gives the network 60 s */
+    shannond_request_async (self,
+                            g_strdup_printf ("ussd %s %s", answer ? "reply" : "new", command),
+                            70, (GAsyncReadyCallback) ussd_send_ready, task);
+}
+
+static gboolean
+ussd_cancel_finish (MMIfaceModem3gppUssd  *self,
+                    GAsyncResult          *res,
+                    GError               **error)
+{
+    g_autofree gchar *reply = NULL;
+
+    reply = shannond_request_finish (res, error);
+    mm_iface_modem_3gpp_ussd_update_state (self, MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE);
+    return !!reply;
+}
+
+static void
+ussd_cancel (MMIfaceModem3gppUssd *self,
+             GAsyncReadyCallback   callback,
+             gpointer              user_data)
+{
+    shannond_request_async (self, g_strdup ("ussd cancel"), 10, callback, user_data);
 }
 
 /*****************************************************************************/
@@ -571,8 +903,36 @@ iface_modem_init (MMIfaceModemInterface *iface)
     iface->load_supported_capabilities_finish = load_supported_capabilities_finish;
     iface->load_current_capabilities = load_current_capabilities;
     iface->load_current_capabilities_finish = load_current_capabilities_finish;
+    iface->load_power_state = load_power_state;
+    iface->load_power_state_finish = load_power_state_finish;
+    iface->modem_power_up = modem_power_up;
+    iface->modem_power_up_finish = modem_power_up_finish;
+    iface->modem_power_down = modem_power_down;
+    iface->modem_power_down_finish = modem_power_down_finish;
+    iface->load_signal_quality = load_signal_quality;
+    iface->load_signal_quality_finish = load_signal_quality_finish;
     iface->create_bearer = create_bearer;
     iface->create_bearer_finish = create_bearer_finish;
+}
+
+static void
+iface_modem_3gpp_ussd_init (MMIfaceModem3gppUssdInterface *iface)
+{
+    iface->check_support = ussd_true;
+    iface->check_support_finish = ussd_true_finish;
+    /* replies come as the answer to the request */
+    iface->setup_unsolicited_events = ussd_true;
+    iface->setup_unsolicited_events_finish = ussd_true_finish;
+    iface->enable_unsolicited_events = ussd_true;
+    iface->enable_unsolicited_events_finish = ussd_true_finish;
+    iface->disable_unsolicited_events = ussd_true;
+    iface->disable_unsolicited_events_finish = ussd_true_finish;
+    iface->cleanup_unsolicited_events = ussd_true;
+    iface->cleanup_unsolicited_events_finish = ussd_true_finish;
+    iface->send = ussd_send;
+    iface->send_finish = ussd_send_finish;
+    iface->cancel = ussd_cancel;
+    iface->cancel_finish = ussd_cancel_finish;
 }
 
 static void
