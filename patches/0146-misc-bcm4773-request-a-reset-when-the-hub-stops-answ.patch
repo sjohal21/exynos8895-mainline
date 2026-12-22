@@ -1,0 +1,95 @@
+From 053ae8e3b04bdbc511c6a2d289be18c6c130eb93 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 16 Dec 2026 21:02:20 +0000
+Subject: [PATCH 146/146] misc: bcm4773: request a reset when the hub stops answering
+
+After about four hours and 140 suspend-to-idle cycles the sensor hub of a
+Galaxy S8 stopped answering instructions and sending data, while the SPI
+link kept working. Every later instruction timed out and all the sensors
+stayed dead until the loader was restarted.
+
+Request a hub reset after three unanswered instructions in a row, as
+Samsung's driver does, and send nothing until the hub has been set up
+again. Sensors that stay on need no instructions, so also read the hub's
+id every five seconds while one is on.
+
+Needs a loader that acts on BBD:RESET_REQ. Tested on a Galaxy S8
+(SM-G950F) by stopping the loader for 15 seconds: the hub was reset and
+all the sensors came back without help.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/misc/bcm4773/bcm4773-ssp.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/drivers/misc/bcm4773/bcm4773-ssp.c b/drivers/misc/bcm4773/bcm4773-ssp.c
+index 48241bcb3..88780b3c8 100644
+--- a/drivers/misc/bcm4773/bcm4773-ssp.c
++++ b/drivers/misc/bcm4773/bcm4773-ssp.c
+@@ -71,6 +71,8 @@
+ #define SSP_TIMEOUT_MS		1000
+ #define SSP_IDLE_MS		5000
+ #define SSP_MAX_DATA		2048
++/* unanswered instructions in a row before asking for a hub reset */
++#define SSP_MAX_TIMEOUTS	3
+ 
+ /* the hub's sensor types */
+ enum {
+@@ -179,6 +181,7 @@ struct bcm4773_ssp {
+ 
+ 	bool ready;			/* hub firmware runs (ESW:READY) */
+ 	bool initialized;		/* our setup done */
++	unsigned int timeouts;		/* unanswered instructions in a row */
+ 	u64 sensor_state;		/* sensors the hub has */
+ 	u32 fw_rev;
+ 	struct work_struct init_work;
+@@ -261,8 +264,19 @@ static int ssp_xfer(struct bcm4773_ssp *ssp, u8 cmd, u16 options, u32 data,
+ 
+ 	if (ret) {
+ 		dev_err(ssp->dev, "instruction %#x: %d\n", cmd, ret);
++		/*
++		 * The hub's firmware can stop answering while the SPI link
++		 * still works; only a reset and a new patch download help.
++		 * No instructions until then (bcm4773_ssp_on_mcu_ready()).
++		 */
++		if (ret == -ETIMEDOUT && ++ssp->timeouts >= SSP_MAX_TIMEOUTS) {
++			ssp->timeouts = 0;
++			ssp->initialized = false;
++			bcm4773_request_reset(ssp->bcm);
++		}
+ 		return ret;
+ 	}
++	ssp->timeouts = 0;
+ 	return msg.status;
+ }
+ 
+@@ -621,6 +635,7 @@ void bcm4773_ssp_on_mcu_ready(struct bcm4773_ssp *ssp, bool ready)
+ {
+ 	ssp->ready = ready;
+ 	ssp->initialized = false;
++	ssp->timeouts = 0;
+ 	ssp->rxlen = 0;
+ 	ssp->required = 4;
+ 	ssp->in_body = false;
+@@ -636,6 +651,7 @@ static void ssp_idle_work(struct work_struct *work)
+ 	struct bcm4773_ssp *ssp = container_of(to_delayed_work(work),
+ 					       struct bcm4773_ssp, idle_work);
+ 	bool active = false;
++	u8 id;
+ 	int i;
+ 
+ 	mutex_lock(&ssp->lock);
+@@ -654,6 +670,13 @@ static void ssp_idle_work(struct work_struct *work)
+ 			active = true;
+ 		}
+ 	}
++	/*
++	 * Sensors that stay on need no instructions, and on-change sensors
++	 * may be silent for long: ask the hub for its id now and then, so
++	 * that one that stopped answering is noticed (ssp_xfer()).
++	 */
++	if (active && ssp->initialized)
++		ssp_read(ssp, AP_WHOAMI, &id, 1);
+ 	mutex_unlock(&ssp->lock);
+ 
+ 	if (active)
