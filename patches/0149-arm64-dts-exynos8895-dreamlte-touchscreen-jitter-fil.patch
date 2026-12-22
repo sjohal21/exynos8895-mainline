@@ -1,0 +1,40 @@
+From 2c465bbbd42834e805a3551fdfdb251e16a46909 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 16 Dec 2026 21:02:20 +0000
+Subject: [PATCH 149/149] arm64: dts: exynos8895-dreamlte: touchscreen jitter
+ filter
+
+The S6SY761 reports single steps on a 4096 x 4096 grid over a 69 x 142 mm
+panel. The first movement of a landing finger is usually an x-only step,
+and swipe trackers that take the direction from the first movement then
+reject vertical swipes, so some swipes are lost.
+
+Set the standard fuzz properties (16 in x, 8 in y): changes under half of
+that, 0.14 mm on either axis, are held back by the input core.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index aefac2bbe..926f9d813 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -44,6 +44,16 @@ touchscreen@48 {
+ 		interrupt-parent = <&gpa1>;
+ 		interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+ 
++		/*
++		 * Jitter filter. The controller reports single steps on a
++		 * square grid over a tall panel, so the first movement of a
++		 * landing finger is usually an x-only step, and swipe
++		 * trackers that take the direction from it throw vertical
++		 * swipes away. Holds back changes under fuzz / 2: 0.14 mm.
++		 */
++		touchscreen-fuzz-x = <16>;
++		touchscreen-fuzz-y = <8>;
++
+ 		avdd-supply = <&tsp_avdd>;
+ 		vdd-supply = <&tsp_io>;
+ 	};
