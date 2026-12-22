@@ -1,0 +1,126 @@
+From 792dd67b3d37c82912158ce5850061b3c6b3cd74 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 13:30:45 +0000
+Subject: [PATCH 165/174] regulator: s2mps17: apply the vendor PMIC set-up at
+ probe
+
+The bootloader leaves the S2MPS17 at its reset defaults, with the CPU, MIF,
+INT, CAM and G3D bucks always on (CTRL mode 3). Samsung's kernel sets them to
+follow PWREN or PWREN_MIF, routes LDO4/5/8/11/12 to MIF (SELMIF1), turns the
+unused LDO20/LDO43 off and sets the SMPL warning threshold. Without this,
+system SLEEP never returns after a PMIC reset (forced restart); the PMIC
+keeps the values over warm resets.
+
+Add a samsung,init-regs property of <reg mask value> triplets applied at
+probe, and list the vendor values, the same on the S8 and the S8+.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ .../dts/exynos/exynos8895-dream-common.dtsi   | 17 ++++++
+ drivers/regulator/s2mps17-regulator.c         | 54 ++++++++++++++++++-
+ 2 files changed, 70 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+index 33d6580b4..73e9d86de 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+@@ -1191,6 +1191,23 @@ pmic@1 {
+ 		compatible = "samsung,s2mps17-pmic";
+ 		reg = <0x1>;
+ 
++		/*
++		 * The vendor kernel's set-up (its s2mps17 driver and device tree,
++		 * same on dreamlte and dream2lte). Without the buck modes the bucks
++		 * stay fully on in SLEEP and deep sleep never returns.
++		 */
++		samsung,init-regs =
++			<0x19 0xc0 0x80>,	/* BUCK1 vdd_mif: on with PWREN_MIF */
++			<0x1b 0xc0 0x40>,	/* BUCK2 vdd_cpucl0: on with PWREN */
++			<0x1d 0xc0 0x40>,	/* BUCK3 vdd_cpucl1: on with PWREN */
++			<0x1f 0xc0 0x80>,	/* BUCK4 vdd_int: on with PWREN_MIF */
++			<0x21 0xc0 0x80>,	/* BUCK5 vdd_cam: on with PWREN_MIF */
++			<0x23 0xc0 0x80>,	/* BUCK6 vdd_g3d: on with PWREN_MIF */
++			<0x51 0xc0 0x00>,	/* LDO20 (unused): off */
++			<0x68 0xc0 0x00>,	/* LDO43 (unused): off */
++			<0x9c 0xff 0xd6>,	/* SELMIF1: LDO4, 5, 8, 11, 12 follow MIF */
++			<0x13 0xf8 0x80>;	/* CTRL2: SMPL warning at 2.9 V, 100 mV hysteresis */
++
+ 		regulators {
+ 			sd_vqmmc: LDO2 {
+ 				regulator-name = "sd-vqmmc";
+diff --git a/drivers/regulator/s2mps17-regulator.c b/drivers/regulator/s2mps17-regulator.c
+index 696440b54..f300d5632 100644
+--- a/drivers/regulator/s2mps17-regulator.c
++++ b/drivers/regulator/s2mps17-regulator.c
+@@ -84,18 +84,70 @@ static const struct regmap_config s2mps17_regmap_config = {
+ 	.max_register = 0xff,
+ };
+ 
++/*
++ * "samsung,init-regs" lists <reg mask value> updates applied at probe: the
++ * set-up the vendor kernel does at every boot that the bootloader doesn't,
++ * mainly the sleep behaviour of the rails (CTRL[7:6]: 0 off, 1 on with PWREN,
++ * 2 on with PWREN_MIF, 3 always on). The PMIC keeps its registers over a
++ * warm reset, but a PMIC reset (forced restart) returns them to their
++ * defaults, so they are applied again at every probe.
++ */
++static int s2mps17_apply_init_regs(struct device *dev, struct regmap *regmap)
++{
++	const char *prop = "samsung,init-regs";
++	unsigned int before, after;
++	int n, i, ret;
++	u32 *t;
++
++	n = of_property_count_u32_elems(dev->of_node, prop);
++	if (n <= 0)
++		return 0;
++	if (n % 3)
++		return dev_err_probe(dev, -EINVAL, "%s: not <reg mask value> triplets\n", prop);
++
++	t = devm_kcalloc(dev, n, sizeof(*t), GFP_KERNEL);
++	if (!t)
++		return -ENOMEM;
++	ret = of_property_read_u32_array(dev->of_node, prop, t, n);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < n; i += 3) {
++		if (t[i] > 0xff || t[i + 1] > 0xff || t[i + 2] & ~t[i + 1])
++			return dev_err_probe(dev, -EINVAL, "%s: bad entry %d\n", prop, i / 3);
++		ret = regmap_read(regmap, t[i], &before);
++		if (!ret)
++			ret = regmap_update_bits(regmap, t[i], t[i + 1], t[i + 2]);
++		if (!ret)
++			ret = regmap_read(regmap, t[i], &after);
++		if (ret)
++			return dev_err_probe(dev, ret, "init write to 0x%02x failed\n", t[i]);
++		if (before != after)
++			dev_dbg(dev, "0x%02x: 0x%02x -> 0x%02x\n", t[i], before, after);
++		if ((after & t[i + 1]) != t[i + 2])
++			dev_warn(dev, "0x%02x reads 0x%02x after the init write\n", t[i], after);
++	}
++	dev_info(dev, "applied %d init register settings\n", n / 3);
++
++	return 0;
++}
++
+ static int s2mps17_regulator_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+ 	struct regulator_config config = { };
+ 	struct regmap *regmap;
+-	int i;
++	int i, ret;
+ 
+ 	regmap = devm_regmap_init_i2c(client, &s2mps17_regmap_config);
+ 	if (IS_ERR(regmap))
+ 		return dev_err_probe(dev, PTR_ERR(regmap),
+ 				     "failed to init regmap\n");
+ 
++	ret = s2mps17_apply_init_regs(dev, regmap);
++	if (ret)
++		return ret;
++
+ 	config.dev = dev;
+ 	config.regmap = regmap;
+ 

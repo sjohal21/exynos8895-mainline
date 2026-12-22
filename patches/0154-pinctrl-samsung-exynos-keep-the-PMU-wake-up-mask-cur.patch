@@ -1,0 +1,55 @@
+From b859b14c521ccbfe99cfc1407cab2d63ff9ba553 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Fri, 27 Nov 2026 22:57:53 +0000
+Subject: [PATCH 154/174] pinctrl: samsung: exynos: keep the PMU wake-up mask
+ current
+
+exynos_wkup_irq_set_wake() only updated the mask kept in memory, which the
+late system suspend callback writes to the PMU. Dedicated wake IRQs
+(dev_pm_set_wake_irq(), "wakeup-source" on I2C devices) are armed at the
+start of the noirq phase, after that, so they stayed masked in the PMU and
+could not wake the SoC from system sleep. Write the register whenever a wake
+setting changes.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/pinctrl/samsung/pinctrl-exynos.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/drivers/pinctrl/samsung/pinctrl-exynos.c b/drivers/pinctrl/samsung/pinctrl-exynos.c
+index 81fe0b08a..8d0fbc252 100644
+--- a/drivers/pinctrl/samsung/pinctrl-exynos.c
++++ b/drivers/pinctrl/samsung/pinctrl-exynos.c
+@@ -520,9 +520,15 @@ gs101_pinctrl_set_eint_wakeup_mask(struct samsung_pinctrl_drv_data *drvdata,
+ 	}
+ }
+ 
++static void
++exynos_pinctrl_set_eint_wakeup_mask(struct samsung_pinctrl_drv_data *drvdata,
++				    struct exynos_irq_chip *irq_chip);
++
+ static int exynos_wkup_irq_set_wake(struct irq_data *irqd, unsigned int on)
+ {
+ 	struct samsung_pin_bank *bank = irq_data_get_irq_chip_data(irqd);
++	struct samsung_pinctrl_drv_data *drvdata = bank->drvdata;
++	struct exynos_irq_chip *our_chip = to_exynos_irq_chip(irqd->chip);
+ 	unsigned long bit = 1UL << (2 * bank->eint_offset + irqd->hwirq);
+ 
+ 	pr_info("wake %s for irq %u (%s-%lu)\n", str_enabled_disabled(on),
+@@ -533,6 +539,16 @@ static int exynos_wkup_irq_set_wake(struct irq_data *irqd, unsigned int on)
+ 	else
+ 		eint_wake_mask_values[0] &= ~bit;
+ 
++	/*
++	 * Dedicated wake IRQs (dev_pm_set_wake_irq(), "wakeup-source" on I2C
++	 * devices) are armed at the start of the noirq phase, after the late
++	 * suspend that writes the mask below: keep the PMU register current.
++	 */
++	if (our_chip->set_eint_wakeup_mask == exynos_pinctrl_set_eint_wakeup_mask &&
++	    drvdata->retention_ctrl && drvdata->retention_ctrl->priv)
++		regmap_write(drvdata->retention_ctrl->priv,
++			     our_chip->eint_wake_mask_reg, eint_wake_mask_values[0]);
++
+ 	return 0;
+ }
+ 

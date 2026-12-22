@@ -1,0 +1,29 @@
+From ed75a1e1ce07960852eb1380ce6bb0e96f39a539 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sat, 5 Dec 2026 21:00:39 +0000
+Subject: [PATCH 152/174] scsi: ufs: exynos: Exynos8895 system suspend with the
+ device and link off (UFS_PM_LVL_5)
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/ufs/host/ufs-exynos.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/ufs/host/ufs-exynos.c b/drivers/ufs/host/ufs-exynos.c
+index e901773b5..9c92818ac 100644
+--- a/drivers/ufs/host/ufs-exynos.c
++++ b/drivers/ufs/host/ufs-exynos.c
+@@ -2079,6 +2079,13 @@ static int exynos8895_ufs_drv_init(struct exynos_ufs *ufs)
+ 		regmap_update_bits(ufs->sysreg, EXYNOS8895_UFS_TCXO_SEL,
+ 				   BIT(0), BIT(0));
+ 
++	/*
++	 * System SLEEP drops the device rails (ufs-vcc is a non-alive GPIO) and
++	 * powers the host off: suspend with the device off and the link off, as
++	 * Samsung does (UFS_PM_LVL_5), so resume does a full reset and restore.
++	 */
++	hba->spm_lvl = UFS_PM_LVL_5;
++
+ 	/* set ACG to be controlled by UFS_ACG_DISABLE */
+ 	reg = hci_readl(ufs, HCI_IOP_ACG_DISABLE);
+ 	hci_writel(ufs, reg & ~HCI_IOP_ACG_DISABLE_EN, HCI_IOP_ACG_DISABLE);

@@ -1,0 +1,46 @@
+From 566dbcb37fa548ca419b0bda6d5d5705a339582c Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 15:00:26 +0000
+Subject: [PATCH 171/174] misc: bcm4773: don't wake the system for sensor data
+
+The hub raises host_req for its next data, which the suspended driver
+doesn't serve: the line stays high. As a wakeup source it ended every
+suspend-to-RAM after about a second on the Galaxy S8.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/misc/bcm4773/bcm4773-core.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/misc/bcm4773/bcm4773-core.c b/drivers/misc/bcm4773/bcm4773-core.c
+index b7e18a7d2..20fc03cdc 100644
+--- a/drivers/misc/bcm4773/bcm4773-core.c
++++ b/drivers/misc/bcm4773/bcm4773-core.c
+@@ -531,7 +531,6 @@ static int bcm4773_cdev_open(struct inode *inode, struct file *file)
+ 		mutex_unlock(&bcm->wlock);
+ 		memset(&bcm->tl, 0, sizeof(bcm->tl));
+ 		bcm4773_enable_irq(bcm);
+-		enable_irq_wake(bcm->irq);
+ 	}
+ 
+ 	return stream_open(inode, file);
+@@ -544,7 +543,6 @@ static int bcm4773_cdev_release(struct inode *inode, struct file *file)
+ 	struct bcm4773 *bcm = cd->bcm;
+ 
+ 	if (cd == &bcm->tty) {
+-		disable_irq_wake(bcm->irq);
+ 		bcm4773_disable_irq(bcm);
+ 	}
+ 	if (cd == &bcm->sensor && bcm->ssp)
+@@ -990,7 +988,10 @@ static int bcm4773_suspend(struct device *dev)
+ 
+ 	if (bcm->ssp)
+ 		bcm4773_ssp_suspend(bcm->ssp);
+-	/* the hub keeps running; host_req stays a wakeup source */
++	/*
++	 * The hub keeps running and raises host_req for its next data, which
++	 * nobody serves until resume: not a wakeup source.
++	 */
+ 	bcm4773_disable_irq(bcm);
+ 	flush_workqueue(bcm->wq);
+ 

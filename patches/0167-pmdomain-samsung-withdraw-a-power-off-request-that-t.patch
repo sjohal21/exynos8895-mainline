@@ -1,0 +1,58 @@
+From 8f81611d0475880334d207ba8145f810c307dead Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 14:12:24 +0000
+Subject: [PATCH 167/174] pmdomain: samsung: withdraw a power off request that
+ timed out
+
+When a domain doesn't report off within 1 ms, exynos_pd_power() returns an
+error and genpd keeps treating the domain as on, but the power off request
+stays in the configuration register: the domain can still go off later. A
+device in it is then used without the domain being powered on, which on the
+Exynos8895 is fatal. Seen on the Galaxy S8 with the A-Box domain: "Power
+domain abox disable failed" on the way into s2idle, then a hang in the noirq
+resume.
+
+Write the power on configuration back and wait for it, so that the hardware
+matches what genpd assumes.
+
+Tested by forcing the timeout: without this the resume crashes (2 of 2),
+with it the system resumes (4 of 4).
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/pmdomain/samsung/exynos-pm-domains.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/drivers/pmdomain/samsung/exynos-pm-domains.c b/drivers/pmdomain/samsung/exynos-pm-domains.c
+index 5c3aa8983..6d22d2797 100644
+--- a/drivers/pmdomain/samsung/exynos-pm-domains.c
++++ b/drivers/pmdomain/samsung/exynos-pm-domains.c
+@@ -10,6 +10,7 @@
+ // based power domain support is included.
+ 
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/err.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+@@ -53,6 +54,20 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
+ 		if (!timeout) {
+ 			op = (power_on) ? "enable" : "disable";
+ 			pr_err("Power domain %s %s failed\n", domain->name, op);
++			/*
++			 * genpd keeps the domain on after a failed power off:
++			 * withdraw the request, or the domain may still go
++			 * off later, under devices that are then used
++			 * without powering it on.
++			 */
++			if (!power_on) {
++				writel_relaxed(pd->local_pwr_cfg, base);
++				if (readl_relaxed_poll_timeout_atomic(base + 0x4, pwr,
++						(pwr & pd->local_pwr_cfg) == pd->local_pwr_cfg,
++						10, 10000))
++					pr_err("Power domain %s stuck: status %#x\n",
++					       domain->name, pwr);
++			}
+ 			return -ETIMEDOUT;
+ 		}
+ 		timeout--;

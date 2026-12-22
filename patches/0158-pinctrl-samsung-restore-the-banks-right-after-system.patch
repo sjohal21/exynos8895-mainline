@@ -1,0 +1,127 @@
+From e0bacc792e39428bdf7cf69b67c6f21e12631e63 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 9 Dec 2026 11:34:08 +0000
+Subject: [PATCH 158/174] pinctrl: samsung: restore the banks right after
+ system sleep
+
+On SoCs whose pin controllers lose their state in system sleep (Exynos
+8895 SLEEP), the bank registers come back at their reset values, and
+the pads stay frozen by the PMU pad retention only until it is
+released. samsung_pinctrl_resume() restores the banks and then releases
+the retention, but it ran in the early resume phase, after every noirq
+callback: a noirq consumer such as a PCIe host controller found PERST#
+and CLKREQ# not configured yet, so the link never trained and the
+endpoint resumed inaccessible.
+
+Save and restore the banks of controllers outside a power domain from
+syscore, right after the sleep call returns, as Samsung's kernel does.
+Probe order puts the pin controllers first; syscore resumes in
+registration order and suspends in reverse. Controllers in a power
+domain (the A-Box pin controller) use the noirq callbacks instead:
+genpd powers their domain for them, which syscore can't. The order
+inside the callbacks (registers first, then the retention release) is
+unchanged.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/pinctrl/samsung/pinctrl-samsung.c | 51 ++++++++++++++++++++++-
+ drivers/pinctrl/samsung/pinctrl-samsung.h |  2 +
+ 2 files changed, 51 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pinctrl/samsung/pinctrl-samsung.c b/drivers/pinctrl/samsung/pinctrl-samsung.c
+index 60b44cfad..4c535c229 100644
+--- a/drivers/pinctrl/samsung/pinctrl-samsung.c
++++ b/drivers/pinctrl/samsung/pinctrl-samsung.c
+@@ -1259,6 +1259,8 @@ samsung_pinctrl_get_soc_data(struct samsung_pinctrl_drv_data *d,
+ 	return ctrl;
+ }
+ 
++static const struct syscore_ops samsung_pinctrl_syscore_ops;
++
+ static int samsung_pinctrl_probe(struct platform_device *pdev)
+ {
+ 	struct samsung_pinctrl_drv_data *drvdata;
+@@ -1333,6 +1335,21 @@ static int samsung_pinctrl_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, drvdata);
+ 
++	/*
++	 * Controllers outside a power domain save and restore their banks from
++	 * syscore, right after the system sleep call returns: when the SoC lost
++	 * their state (Exynos 8895 SLEEP), the pads follow the reset values of
++	 * the bank registers from the moment the PMU wakes, so the time until
++	 * the restore must be short (a chip enable driven by such a pin drops
++	 * for that long). Probe order puts suppliers first, and syscore resumes
++	 * in registration order and suspends in reverse.
++	 */
++	if (IS_ENABLED(CONFIG_PM_SLEEP) && !dev->pm_domain) {
++		drvdata->syscore.ops = &samsung_pinctrl_syscore_ops;
++		drvdata->syscore.data = drvdata;
++		register_syscore(&drvdata->syscore);
++	}
++
+ 	return 0;
+ 
+ err_unregister:
+@@ -1538,9 +1555,39 @@ static const struct of_device_id samsung_pinctrl_dt_match[] = {
+ 	{},
+ };
+ 
++static int samsung_pinctrl_syscore_suspend(void *data)
++{
++	struct samsung_pinctrl_drv_data *drvdata = data;
++
++	return samsung_pinctrl_suspend(drvdata->dev);
++}
++
++static void samsung_pinctrl_syscore_resume(void *data)
++{
++	struct samsung_pinctrl_drv_data *drvdata = data;
++
++	samsung_pinctrl_resume(drvdata->dev);
++}
++
++static const struct syscore_ops samsung_pinctrl_syscore_ops = {
++	.suspend	= samsung_pinctrl_syscore_suspend,
++	.resume		= samsung_pinctrl_syscore_resume,
++};
++
++/* Controllers in a power domain: genpd powers it for the noirq callbacks */
++static int __maybe_unused samsung_pinctrl_suspend_noirq(struct device *dev)
++{
++	return dev->pm_domain ? samsung_pinctrl_suspend(dev) : 0;
++}
++
++static int __maybe_unused samsung_pinctrl_resume_noirq(struct device *dev)
++{
++	return dev->pm_domain ? samsung_pinctrl_resume(dev) : 0;
++}
++
+ static const struct dev_pm_ops samsung_pinctrl_pm_ops = {
+-	SET_LATE_SYSTEM_SLEEP_PM_OPS(samsung_pinctrl_suspend,
+-				     samsung_pinctrl_resume)
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(samsung_pinctrl_suspend_noirq,
++				  samsung_pinctrl_resume_noirq)
+ };
+ 
+ static struct platform_driver samsung_pinctrl_driver = {
+diff --git a/drivers/pinctrl/samsung/pinctrl-samsung.h b/drivers/pinctrl/samsung/pinctrl-samsung.h
+index bb02fb49b..17b8f0142 100644
+--- a/drivers/pinctrl/samsung/pinctrl-samsung.h
++++ b/drivers/pinctrl/samsung/pinctrl-samsung.h
+@@ -14,6 +14,7 @@
+ #define __PINCTRL_SAMSUNG_H
+ 
+ #include <linux/pinctrl/pinctrl.h>
++#include <linux/syscore_ops.h>
+ #include <linux/pinctrl/pinmux.h>
+ #include <linux/pinctrl/pinconf.h>
+ #include <linux/pinctrl/consumer.h>
+@@ -319,6 +320,7 @@ struct samsung_pin_ctrl {
+  */
+ struct samsung_pinctrl_drv_data {
+ 	struct list_head		node;
++	struct syscore			syscore;
+ 	void __iomem			*virt_base;
+ 	struct device			*dev;
+ 	int				irq;

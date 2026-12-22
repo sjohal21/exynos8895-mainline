@@ -1,0 +1,27 @@
+From d1ba9f237d06daf5d078d3eb1eade5a618d16b34 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Tue, 15 Dec 2026 15:37:10 +0000
+Subject: [PATCH 174/174] arm64: dts: exynos8895-dream-common: wake up on USB-C
+ attach and detach
+
+The S2MM005 interrupt reports cable and charger changes; as a wakeup source
+the I2C core arms it for suspend.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+index 6fdea3f7e..0c289dd9e 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+@@ -1113,6 +1113,8 @@ typec@33 {
+ 		pinctrl-0 = <&usbpd_irq>;
+ 		pinctrl-names = "default";
+ 		vbus-supply = <&otg_vbus>;
++		/* plugging or unplugging a cable or charger wakes the phone */
++		wakeup-source;
+ 
+ 		connector {
+ 			compatible = "usb-c-connector";

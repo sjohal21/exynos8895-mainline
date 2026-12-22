@@ -1,0 +1,107 @@
+From 8a6be92c7f1b742515fae7caad2d79dbc29aa74b Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 9 Dec 2026 20:47:41 +0000
+Subject: [PATCH 150/174] watchdog: s3c2410: keep running through
+ suspend-to-RAM on Exynos8895
+
+The driver stops the watchdog in every system suspend, so a hang in a
+suspend or resume step (a device callback, the firmware call, the SoC
+stalling on its way into sleep) leaves the system dead until a forced
+restart, which on phones also loses the RAM console.
+
+On Exynos8895 the watchdog's clock stops by itself in the SoC's
+suspend-to-RAM state (the sleep sequence turns the oscillator off), so a
+running watchdog can stay enabled: it doesn't count while the system
+sleeps, and resets the system if a suspend or resume step hangs. Add a
+QUIRK_STOPS_IN_SLEEP for that and, with it, keep an active watchdog
+running for suspend-to-RAM, starting from a full timeout. Suspend-to-idle
+and hibernation still stop it.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/watchdog/s3c2410_wdt.c | 29 ++++++++++++++++++++++++++++-
+ 1 file changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/watchdog/s3c2410_wdt.c b/drivers/watchdog/s3c2410_wdt.c
+index 7a51bf639..f614e8ded 100644
+--- a/drivers/watchdog/s3c2410_wdt.c
++++ b/drivers/watchdog/s3c2410_wdt.c
+@@ -28,6 +28,7 @@
+ #include <linux/regmap.h>
+ #include <linux/delay.h>
+ #include <linux/math64.h>
++#include <linux/suspend.h>
+ 
+ #define S3C2410_WTCON		0x00
+ #define S3C2410_WTDAT		0x04
+@@ -129,6 +130,12 @@
+  * %QUIRK_HAS_32BIT_CNT: WTDAT and WTCNT are 32-bit registers. With these
+  * 32-bit registers, larger values will be set, which means that larger timeouts
+  * value can be set.
++ *
++ * %QUIRK_STOPS_IN_SLEEP: the watchdog's source clock stops while the SoC is in
++ * its suspend-to-RAM state, so a running watchdog can stay enabled through
++ * suspend-to-RAM: it doesn't count while the system sleeps, but resets the
++ * system if a suspend or resume step hangs. Not for suspend-to-idle, where
++ * it keeps counting.
+  */
+ #define QUIRK_HAS_WTCLRINT_REG			BIT(0)
+ #define QUIRK_HAS_PMU_MASK_RESET		BIT(1)
+@@ -137,6 +144,7 @@
+ #define QUIRK_HAS_PMU_CNT_EN			BIT(4)
+ #define QUIRK_HAS_DBGACK_BIT			BIT(5)
+ #define QUIRK_HAS_32BIT_CNT			BIT(6)
++#define QUIRK_STOPS_IN_SLEEP			BIT(7)
+ 
+ /* These quirks require that we have a PMU register map */
+ #define QUIRKS_HAVE_PMUREG \
+@@ -201,6 +209,7 @@ struct s3c2410_wdt {
+ 	spinlock_t		lock;
+ 	unsigned long		wtcon_save;
+ 	unsigned long		wtdat_save;
++	bool			kept_in_suspend;
+ 	struct watchdog_device	wdt_device;
+ 	struct notifier_block	freq_transition;
+ 	const struct s3c2410_wdt_variant *drv_data;
+@@ -248,8 +257,10 @@ static const struct s3c2410_wdt_variant drv_data_exynos8895 = {
+ 	.mask_bit = 24,
+ 	.rst_stat_reg = EXYNOS5_RST_STAT_REG_OFFSET,
+ 	.rst_stat_bit = 24,	/* A53 WDTRESET */
++	/* SLEEP stops the oscillator (PMU OSCCLK_SLEEP = 0) */
+ 	.quirks = QUIRK_HAS_WTCLRINT_REG | QUIRK_HAS_PMU_MASK_RESET | \
+-		  QUIRK_HAS_PMU_RST_STAT | QUIRK_HAS_PMU_AUTO_DISABLE,
++		  QUIRK_HAS_PMU_RST_STAT | QUIRK_HAS_PMU_AUTO_DISABLE | \
++		  QUIRK_STOPS_IN_SLEEP,
+ };
+ 
+ static const struct s3c2410_wdt_variant drv_data_exynos850_cl0 = {
+@@ -902,6 +913,17 @@ static int s3c2410wdt_suspend(struct device *dev)
+ 	int ret;
+ 	struct s3c2410_wdt *wdt = dev_get_drvdata(dev);
+ 
++	/*
++	 * Where the watchdog stops by itself in suspend-to-RAM, keep a running
++	 * one running: a hang in a suspend or resume step then ends in a
++	 * watchdog reset instead of a dead system. Start from a full timeout.
++	 */
++	wdt->kept_in_suspend = (wdt->drv_data->quirks & QUIRK_STOPS_IN_SLEEP) &&
++			       pm_suspend_target_state == PM_SUSPEND_MEM &&
++			       watchdog_active(&wdt->wdt_device);
++	if (wdt->kept_in_suspend)
++		return s3c2410wdt_keepalive(&wdt->wdt_device);
++
+ 	/* Save watchdog state, and turn it off. */
+ 	wdt->wtcon_save = readl(wdt->reg_base + S3C2410_WTCON);
+ 	wdt->wtdat_save = readl(wdt->reg_base + S3C2410_WTDAT);
+@@ -921,6 +943,11 @@ static int s3c2410wdt_resume(struct device *dev)
+ 	int ret;
+ 	struct s3c2410_wdt *wdt = dev_get_drvdata(dev);
+ 
++	if (wdt->kept_in_suspend) {
++		wdt->kept_in_suspend = false;
++		return s3c2410wdt_keepalive(&wdt->wdt_device);
++	}
++
+ 	/* Restore watchdog state. */
+ 	writel(wdt->wtdat_save, wdt->reg_base + S3C2410_WTDAT);
+ 	writel(wdt->wtdat_save, wdt->reg_base + S3C2410_WTCNT);/* Reset count */

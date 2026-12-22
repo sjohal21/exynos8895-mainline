@@ -1,0 +1,140 @@
+From 0c777fc515c18307d46dda56e78bb6b39c4ae055 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Wed, 9 Dec 2026 20:55:48 +0000
+Subject: [PATCH 169/174] clk: samsung: exynos8895: leave the gates under
+ hardware control
+
+The bootloader leaves the Exynos8895's clock gates under hardware
+(automatic) control, and Samsung's kernel never changes that. Switching
+them to manual mode at boot, as exynos_arm64_init_clocks() does without
+auto_clock_gate, freezes every gate whose manual enable bit the bootloader
+left at 0: harmless while the hardware gated them, but a block without a
+driver to enable its clocks then aborts on access.
+
+Set auto_clock_gate for the six CMUs, and describe their full 64 KiB
+register blocks in the DT, which the automatic mode requires. The global
+OPTION register is left as the bootloader set it. Without a samsung,sysreg
+phandle the CMUs don't enable dynamic root clock gating (a warning at boot).
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi | 12 ++++++------
+ drivers/clk/samsung/clk-exynos8895.c       | 12 ++++++++++++
+ 2 files changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index faa9b0e0a..caaf95713 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -557,7 +557,7 @@ chipid@10000000 {
+ 
+ 		cmu_peris: clock-controller@10010000 {
+ 			compatible = "samsung,exynos8895-cmu-peris";
+-			reg = <0x10010000 0x8000>;
++			reg = <0x10010000 0x10000>;
+ 			#clock-cells = <1>;
+ 			clocks = <&oscclk>,
+ 				 <&cmu_top CLK_DOUT_CMU_PERIS_BUS>;
+@@ -627,7 +627,7 @@ gic: interrupt-controller@10201000 {
+ 
+ 		cmu_peric0: clock-controller@10400000 {
+ 			compatible = "samsung,exynos8895-cmu-peric0";
+-			reg = <0x10400000 0x8000>;
++			reg = <0x10400000 0x10000>;
+ 			#clock-cells = <1>;
+ 			clocks = <&oscclk>,
+ 				 <&cmu_top CLK_DOUT_CMU_PERIC0_BUS>,
+@@ -975,7 +975,7 @@ pinctrl_peric0: pinctrl@104d0000 {
+ 
+ 		cmu_peric1: clock-controller@10800000 {
+ 			compatible = "samsung,exynos8895-cmu-peric1";
+-			reg = <0x10800000 0x8000>;
++			reg = <0x10800000 0x10000>;
+ 			#clock-cells = <1>;
+ 			clocks = <&oscclk>,
+ 				 <&cmu_top CLK_DOUT_CMU_PERIC1_BUS>,
+@@ -1884,7 +1884,7 @@ usbdrd_phy: phy@10e00000 {
+ 
+ 		cmu_fsys0: clock-controller@11000000 {
+ 			compatible = "samsung,exynos8895-cmu-fsys0";
+-			reg = <0x11000000 0x8000>;
++			reg = <0x11000000 0x10000>;
+ 			#clock-cells = <1>;
+ 			clocks = <&oscclk>,
+ 				 <&cmu_top CLK_DOUT_CMU_FSYS0_BUS>,
+@@ -1942,7 +1942,7 @@ ufs_phy: phy@11124000 {
+ 
+ 		cmu_fsys1: clock-controller@11400000 {
+ 			compatible = "samsung,exynos8895-cmu-fsys1";
+-			reg = <0x11400000 0x8000>;
++			reg = <0x11400000 0x10000>;
+ 			#clock-cells = <1>;
+ 			clocks = <&oscclk>,
+ 				 <&cmu_top CLK_DOUT_CMU_FSYS1_BUS>,
+@@ -2157,7 +2157,7 @@ pinctrl_busc: pinctrl@15a30000 {
+ 
+ 		cmu_top: clock-controller@15a80000 {
+ 			compatible = "samsung,exynos8895-cmu-top";
+-			reg = <0x15a80000 0x8000>;
++			reg = <0x15a80000 0x10000>;
+ 			#clock-cells = <1>;
+ 			clocks = <&oscclk>;
+ 			clock-names = "oscclk";
+diff --git a/drivers/clk/samsung/clk-exynos8895.c b/drivers/clk/samsung/clk-exynos8895.c
+index a0e5b7071..e299b37bf 100644
+--- a/drivers/clk/samsung/clk-exynos8895.c
++++ b/drivers/clk/samsung/clk-exynos8895.c
+@@ -1285,6 +1285,8 @@ static const struct samsung_gate_clock top_gate_clks[] __initconst = {
+ };
+ 
+ static const struct samsung_cmu_info top_cmu_info __initconst = {
++	/* gates stay under hardware control, as the bootloader and Samsung leave them */
++	.auto_clock_gate	= true,
+ 	.pll_clks		= top_pll_clks,
+ 	.nr_pll_clks		= ARRAY_SIZE(top_pll_clks),
+ 	.mux_clks		= top_mux_clks,
+@@ -1525,6 +1527,8 @@ static const struct samsung_gate_clock peris_gate_clks[] __initconst = {
+ };
+ 
+ static const struct samsung_cmu_info peris_cmu_info __initconst = {
++	/* gates stay under hardware control, as the bootloader and Samsung leave them */
++	.auto_clock_gate	= true,
+ 	.mux_clks		= peris_mux_clks,
+ 	.nr_mux_clks		= ARRAY_SIZE(peris_mux_clks),
+ 	.gate_clks		= peris_gate_clks,
+@@ -1815,6 +1819,8 @@ static const struct samsung_gate_clock fsys0_gate_clks[] __initconst = {
+ };
+ 
+ static const struct samsung_cmu_info fsys0_cmu_info __initconst = {
++	/* gates stay under hardware control, as the bootloader and Samsung leave them */
++	.auto_clock_gate	= true,
+ 	.mux_clks		= fsys0_mux_clks,
+ 	.nr_mux_clks		= ARRAY_SIZE(fsys0_mux_clks),
+ 	.gate_clks		= fsys0_gate_clks,
+@@ -2114,6 +2120,8 @@ static const struct samsung_gate_clock fsys1_gate_clks[] __initconst = {
+ };
+ 
+ static const struct samsung_cmu_info fsys1_cmu_info __initconst = {
++	/* gates stay under hardware control, as the bootloader and Samsung leave them */
++	.auto_clock_gate	= true,
+ 	.mux_clks		= fsys1_mux_clks,
+ 	.nr_mux_clks		= ARRAY_SIZE(fsys1_mux_clks),
+ 	.gate_clks		= fsys1_gate_clks,
+@@ -2308,6 +2316,8 @@ static const struct samsung_gate_clock peric0_gate_clks[] __initconst = {
+ };
+ 
+ static const struct samsung_cmu_info peric0_cmu_info __initconst = {
++	/* gates stay under hardware control, as the bootloader and Samsung leave them */
++	.auto_clock_gate	= true,
+ 	.mux_clks		= peric0_mux_clks,
+ 	.nr_mux_clks		= ARRAY_SIZE(peric0_mux_clks),
+ 	.gate_clks		= peric0_gate_clks,
+@@ -2753,6 +2763,8 @@ static const struct samsung_gate_clock peric1_gate_clks[] __initconst = {
+ };
+ 
+ static const struct samsung_cmu_info peric1_cmu_info __initconst = {
++	/* gates stay under hardware control, as the bootloader and Samsung leave them */
++	.auto_clock_gate	= true,
+ 	.mux_clks		= peric1_mux_clks,
+ 	.nr_mux_clks		= ARRAY_SIZE(peric1_mux_clks),
+ 	.gate_clks		= peric1_gate_clks,
