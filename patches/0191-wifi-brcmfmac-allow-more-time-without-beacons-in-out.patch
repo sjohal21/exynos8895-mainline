@@ -1,0 +1,60 @@
+From 1765a8daabeba5a216dbfe960113cb6a0f4d1d4a Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:49:14 +0000
+Subject: [PATCH 191/192] wifi: brcmfmac: allow more time without beacons in
+ out-of-band suspend
+
+In this suspend mode the firmware only listens to every third DTIM beacon,
+but the beacon timeout stays at 2 s (4 s without roaming). With a DTIM
+period of 3 that is two or three chances to hear a beacon before the link
+counts as lost. Broadcom's DHD driver, as shipped on the Galaxy S8, uses
+10 s in suspend. Do the same.
+
+In use on a Galaxy S8; a longer hold on the link in sleep was not measured.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ .../net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c  | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index da68a00c3..cb0c269ba 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -4177,6 +4177,7 @@ static void brcmf_report_wowl_wakeind(struct wiphy *wiphy, struct brcmf_if *ifp)
+ #define BRCMF_OOB_UCAST_FILTER_ID	100
+ #define BRCMF_PKT_FILTER_MODE_FORWARD_ON_MATCH	1
+ #define BRCMF_OOB_SUSPEND_BCN_LI_DTIM	3
++#define BRCMF_OOB_SUSPEND_BCN_TIMEOUT	10	/* seconds */
+ 
+ /*
+  * Suspend with an out-of-band host wake and no firmware wowl: the firmware
+@@ -4184,7 +4185,8 @@ static void brcmf_report_wowl_wakeind(struct wiphy *wiphy, struct brcmf_if *ifp)
+  * network has broadcast and multicast frames all the time. Pass only unicast
+  * frames (ARP and IPv6 neighbour solicitation are answered by the offloads),
+  * and save power the way Broadcom's DHD driver does in suspend: PM_MAX, and
+- * listen to every third DTIM beacon.
++ * listen to every third DTIM beacon. As few beacons are heard then, give the
++ * access point more time before the link counts as lost.
+  */
+ static void brcmf_oob_suspend_config(struct brcmf_cfg80211_info *cfg,
+ 				     struct brcmf_if *ifp, bool suspend)
+@@ -4201,6 +4203,10 @@ static void brcmf_oob_suspend_config(struct brcmf_cfg80211_info *cfg,
+ 		brcmf_fil_iovar_int_set(ifp, "pkt_filter_delete",
+ 					BRCMF_OOB_UCAST_FILTER_ID);
+ 		brcmf_fil_iovar_int_set(ifp, "bcn_li_dtim", 0);
++		brcmf_fil_iovar_int_set(ifp, "bcn_timeout",
++					ifp->drvr->settings->roamoff ?
++					BRCMF_DEFAULT_BCN_TIMEOUT_ROAM_OFF :
++					BRCMF_DEFAULT_BCN_TIMEOUT_ROAM_ON);
+ 		brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, cfg->wowl.pre_pmmode);
+ 		cfg->wowl.oob_active = false;
+ 		return;
+@@ -4209,6 +4215,7 @@ static void brcmf_oob_suspend_config(struct brcmf_cfg80211_info *cfg,
+ 	brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &cfg->wowl.pre_pmmode);
+ 	brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, PM_MAX);
+ 	brcmf_fil_iovar_int_set(ifp, "bcn_li_dtim", BRCMF_OOB_SUSPEND_BCN_LI_DTIM);
++	brcmf_fil_iovar_int_set(ifp, "bcn_timeout", BRCMF_OOB_SUSPEND_BCN_TIMEOUT);
+ 
+ 	/* forward a frame if the group bit of its destination address is clear */
+ 	memset(buf, 0, sizeof(buf));

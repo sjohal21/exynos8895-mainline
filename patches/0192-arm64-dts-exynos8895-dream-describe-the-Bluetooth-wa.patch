@@ -1,0 +1,36 @@
+From 76dda5d7d449bc725f3cbe7deb40c362d7ea88fc Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:28:15 +0000
+Subject: [PATCH 192/192] arm64: dts: exynos8895-dream: describe the Bluetooth
+ wake line as an interrupt
+
+The binding wants the host wake line as an interrupt named "host-wakeup";
+host-wakeup-gpios is deprecated. Describe it that way, active high as in
+Samsung's driver.
+
+The driver still reads the old property, so this changes little: the chip
+already slept between transfers.
+
+Tested on a Galaxy S8: scanning, on and off work and the interrupt counts up.
+Waking the system by Bluetooth was not tested.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+index 6c8e58016..d5be6f59e 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+@@ -938,7 +938,9 @@ bluetooth {
+ 		compatible = "brcm,bcm4361-bt";
+ 		shutdown-gpios = <&gpj1 7 GPIO_ACTIVE_HIGH>;
+ 		device-wakeup-gpios = <&gpj1 4 GPIO_ACTIVE_HIGH>;
+-		host-wakeup-gpios = <&gpa2 3 GPIO_ACTIVE_HIGH>;
++		interrupt-parent = <&gpa2>;
++		interrupts = <3 IRQ_TYPE_EDGE_RISING>;
++		interrupt-names = "host-wakeup";
+ 		max-speed = <3000000>;
+ 	};
+ };
