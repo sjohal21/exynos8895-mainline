@@ -1,0 +1,51 @@
+From 342f9e08989d5c04163ec5e88ae77617c1f27475 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 20 Dec 2026 14:36:51 +0000
+Subject: [PATCH 198/202] ASoC: samsung: dream_cs47l93: let the jack switching
+ be turned off
+
+On a plug or unplug the card moves the "Output" control between the
+speaker and the headphones itself. With a sound server that follows the
+"Headphone Jack" control (PipeWire with a port for each output) that
+comes first: after an unplug the stream plays on the speaker at the
+headphones' volume, even with the speaker muted, until the server notices.
+
+Add a jack_switch parameter, on by default as before; with it off the
+card only reports the jack.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ sound/soc/samsung/dream_cs47l93.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/samsung/dream_cs47l93.c b/sound/soc/samsung/dream_cs47l93.c
+index d42efc174..adbecf532 100644
+--- a/sound/soc/samsung/dream_cs47l93.c
++++ b/sound/soc/samsung/dream_cs47l93.c
+@@ -550,6 +550,17 @@ static const struct snd_kcontrol_new dream_controls[] = {
+ 		     dream_output_get, dream_output_put),
+ };
+ 
++/*
++ * A sound server that follows the "Headphone Jack" control picks the output
++ * itself, along with the volume for it: with jack_switch=0 the card only
++ * reports the jack, so that the stream doesn't move to the speaker first, at
++ * the headphones' volume.
++ */
++static bool jack_switch = true;
++module_param(jack_switch, bool, 0644);
++MODULE_PARM_DESC(jack_switch,
++		 "switch between the speaker and the headphones on a plug or unplug");
++
+ /* the jack switches between the speaker and the headphones */
+ static void dream_jack_switch_output(struct dream_priv *priv, bool plugged)
+ {
+@@ -557,7 +568,7 @@ static void dream_jack_switch_output(struct dream_priv *priv, bool plugged)
+ 	unsigned int from = plugged ? 1 : 0, to = plugged ? 0 : 1;
+ 	struct snd_kcontrol *kctl;
+ 
+-	if (dream_output != from)
++	if (!jack_switch || dream_output != from)
+ 		return;
+ 	dream_set_output(card, to);
+ 	kctl = snd_soc_card_get_kcontrol(card, "Output");

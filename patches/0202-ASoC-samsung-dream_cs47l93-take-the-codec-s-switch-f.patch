@@ -1,0 +1,49 @@
+From 38211fee07bd89219e013b4cbcf94d5fda078096 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Fri, 25 Dec 2026 12:38:42 +0000
+Subject: [PATCH 202/202] ASoC: samsung: dream_cs47l93: take the codec's switch
+ from the device tree
+
+The codec driver reads cirrus,gpsw now.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi | 2 ++
+ sound/soc/samsung/dream_cs47l93.c                       | 4 ----
+ 2 files changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+index 6c8e58016..771080682 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+@@ -1006,6 +1006,8 @@ &spi_3 {
+ 
+ 	codec: audio-codec@0 {
+ 		compatible = "cirrus,cs47l93";
++		/* SW1 is in the headphone path */
++		cirrus,gpsw = <3>;
+ 		reg = <0>;
+ 		spi-max-frequency = <25000000>;
+ 
+diff --git a/sound/soc/samsung/dream_cs47l93.c b/sound/soc/samsung/dream_cs47l93.c
+index 956ee3de5..a007fa85d 100644
+--- a/sound/soc/samsung/dream_cs47l93.c
++++ b/sound/soc/samsung/dream_cs47l93.c
+@@ -55,7 +55,6 @@
+ #define MICD_BIAS_STARTTIME	1
+ #define MICD_RATE		7
+ #define MICD_GND		1
+-#define GPSW1_MODE		3
+ #define JACK_INIT_DELAY_MS	30
+ #define MICD_DEBOUNCE_MS	300
+ #define MICD_TIMEOUT_MS		1000
+@@ -326,9 +325,6 @@ static int dream_jack_init(struct dream_priv *priv)
+ 		snd_jack_set_key(priv->jack.jack, dream_buttons[i].btn,
+ 				 dream_buttons[i].key);
+ 
+-	regmap_update_bits(regmap, MADERA_GP_SWITCH_1, MADERA_SW1_MODE_MASK,
+-			   GPSW1_MODE);
+-
+ 	/* mic detect: sense MICDET1, ground and bias as the vendor sets them */
+ 	regmap_update_bits(regmap, MADERA_MIC_DETECT_1_CONTROL_0,
+ 			   MADERA_MICD1_SENSE_MASK | MADERA_MICD1_GND_MASK,

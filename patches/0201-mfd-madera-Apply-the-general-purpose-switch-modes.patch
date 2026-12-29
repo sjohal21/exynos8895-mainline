@@ -1,0 +1,56 @@
+From 4cef6d548d9ed12ea1b43ba50eb23cec6255a361 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Fri, 25 Dec 2026 12:16:19 +0000
+Subject: [PATCH 201/202] mfd: madera: Apply the general purpose switch modes
+
+struct madera_pdata has a gpsw member with a description, but nothing uses
+it, so the switches keep their reset state, open. On the Samsung Galaxy S8
+that leaves the headphone output powered but silent.
+
+Read the modes from the cirrus,gpsw property and write them during init.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/mfd/madera-core.c | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/drivers/mfd/madera-core.c b/drivers/mfd/madera-core.c
+index 8d328dab6..8383327f1 100644
+--- a/drivers/mfd/madera-core.c
++++ b/drivers/mfd/madera-core.c
+@@ -459,6 +459,16 @@ static void madera_set_micbias_info(struct madera *madera)
+ 	}
+ }
+ 
++static void madera_get_gpsw(struct madera *madera)
++{
++	int n = device_property_count_u32(madera->dev, "cirrus,gpsw");
++
++	if (n > 0)
++		device_property_read_u32_array(madera->dev, "cirrus,gpsw",
++					       madera->pdata.gpsw,
++					       min(n, MADERA_MAX_GPSW));
++}
++
+ int madera_dev_init(struct madera *madera)
+ {
+ 	struct device *dev = madera->dev;
+@@ -737,6 +747,18 @@ int madera_dev_init(struct madera *madera)
+ 		goto err_clock;
+ 	}
+ 
++	if (!dev_get_platdata(madera->dev))
++		madera_get_gpsw(madera);
++
++	ret = regmap_update_bits(madera->regmap, MADERA_GP_SWITCH_1,
++				 MADERA_SW1_MODE_MASK | MADERA_SW2_MODE_MASK,
++				 madera->pdata.gpsw[0] << MADERA_SW1_MODE_SHIFT |
++				 madera->pdata.gpsw[1] << MADERA_SW2_MODE_SHIFT);
++	if (ret) {
++		dev_err(madera->dev, "Failed to set GP switches: %d\n", ret);
++		goto err_clock;
++	}
++
+ 	pm_runtime_set_active(madera->dev);
+ 	pm_runtime_enable(madera->dev);
+ 	pm_runtime_set_autosuspend_delay(madera->dev, 100);

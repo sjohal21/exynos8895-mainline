@@ -1,0 +1,97 @@
+From 1d21ee8d889b89f4d38a4e0b3aae5c2678647e62 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:07:03 +0000
+Subject: [PATCH 199/202] ASoC: samsung: dream_cs47l93: stop the codec's clock
+ when it is idle
+
+FLL1 was started once at probe and never stopped. While it runs, the codec
+driver holds a runtime PM reference: the codec's 1.2 V supply, the 26 MHz
+output of the SoC and the FLL stayed on whenever the phone was awake,
+silent or not. Start and stop FLL1 with the codec's bias level, as the
+vendor's card driver does.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ sound/soc/samsung/dream_cs47l93.c | 46 ++++++++++++++++++++++++++-----
+ 1 file changed, 39 insertions(+), 7 deletions(-)
+
+diff --git a/sound/soc/samsung/dream_cs47l93.c b/sound/soc/samsung/dream_cs47l93.c
+index adbecf532..956ee3de5 100644
+--- a/sound/soc/samsung/dream_cs47l93.c
++++ b/sound/soc/samsung/dream_cs47l93.c
+@@ -34,6 +34,7 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/workqueue.h>
+ #include <sound/jack.h>
+ #include <sound/soc.h>
+@@ -245,8 +246,14 @@ static void dream_jack_check(struct dream_priv *priv)
+ {
+ 	unsigned int val;
+ 	bool present;
++	int ret;
+ 
+-	if (regmap_read(priv->madera->regmap, MADERA_IRQ1_RAW_STATUS_7, &val))
++	/* the codec may be asleep, and this register isn't cached */
++	if (pm_runtime_resume_and_get(priv->madera->dev))
++		return;
++	ret = regmap_read(priv->madera->regmap, MADERA_IRQ1_RAW_STATUS_7, &val);
++	pm_runtime_put_autosuspend(priv->madera->dev);
++	if (ret)
+ 		return;
+ 	/* the clamp is on while no plug is in */
+ 	present = !(val & MADERA_MICD_CLAMP_RISE_STS1);
+@@ -398,12 +405,7 @@ static int dream_init(struct snd_soc_pcm_runtime *rtd)
+ 	struct dream_priv *priv = snd_soc_card_get_drvdata(rtd->card);
+ 	int ret;
+ 
+-	ret = snd_soc_component_set_pll(codec, MADERA_FLL1_REFCLK,
+-					MADERA_FLL_SRC_MCLK1, MCLK1_RATE,
+-					SYSCLK_RATE);
+-	if (ret)
+-		return ret;
+-
++	/* FLL1 itself runs while the codec is in use: dream_set_bias_level() */
+ 	ret = snd_soc_component_set_sysclk(codec, MADERA_CLK_SYSCLK_1,
+ 					   MADERA_CLK_SRC_FLL1, SYSCLK_RATE,
+ 					   SND_SOC_CLOCK_IN);
+@@ -586,7 +588,37 @@ static int dream_late_probe(struct snd_soc_card *card)
+ 	return 0;
+ }
+ 
++/*
++ * FLL1 and its 26 MHz reference run only while the codec is in use. A running
++ * FLL also keeps the codec's core supply on.
++ */
++static int dream_set_bias_level(struct snd_soc_card *card,
++				struct snd_soc_dapm_context *dapm,
++				enum snd_soc_bias_level level)
++{
++	struct snd_soc_pcm_runtime *rtd =
++		snd_soc_get_pcm_runtime(card, &card->dai_link[0]);
++	struct snd_soc_component *codec;
++
++	if (!rtd)
++		return 0;
++	codec = snd_soc_rtd_to_codec(rtd, 0)->component;
++	if (dapm != snd_soc_component_to_dapm(codec))
++		return 0;
++
++	if (level == SND_SOC_BIAS_OFF)
++		return snd_soc_component_set_pll(codec, MADERA_FLL1_REFCLK,
++						 MADERA_FLL_SRC_NONE, 0, 0);
++	if (level == SND_SOC_BIAS_STANDBY &&
++	    snd_soc_dapm_get_bias_level(dapm) == SND_SOC_BIAS_OFF)
++		return snd_soc_component_set_pll(codec, MADERA_FLL1_REFCLK,
++						 MADERA_FLL_SRC_MCLK1,
++						 MCLK1_RATE, SYSCLK_RATE);
++	return 0;
++}
++
+ static struct snd_soc_card dream_card = {
++	.set_bias_level		= dream_set_bias_level,
+ 	.name			= "dream",
+ 	.owner			= THIS_MODULE,
+ 	.dai_link		= dream_dai,

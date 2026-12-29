@@ -1,0 +1,44 @@
+From 17b4df17b9f9b869c739829102115a22f57f8f74 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Fri, 25 Dec 2026 12:16:18 +0000
+Subject: [PATCH 200/202] ASoC: dt-bindings: cirrus,madera: Add the general
+ purpose switches
+
+The Madera codecs have one or two analogue switches whose use is up to the
+board. On the Samsung Galaxy S8, SW1 is part of the headphone path, and the
+headphones stay silent unless it is closed.
+
+Add a property for their modes, with the name and meaning the vendor's
+drivers use, like wlf,gpsw on Arizona.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ .../devicetree/bindings/sound/cirrus,madera.yaml  | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/sound/cirrus,madera.yaml b/Documentation/devicetree/bindings/sound/cirrus,madera.yaml
+index 014d4eaa8..ae546cf74 100644
+--- a/Documentation/devicetree/bindings/sound/cirrus,madera.yaml
++++ b/Documentation/devicetree/bindings/sound/cirrus,madera.yaml
+@@ -83,6 +83,21 @@ properties:
+       maximum: 3
+       default: 0
+ 
++  cirrus,gpsw:
++    description:
++      Mode of the general purpose switches, one cell per switch, for
++      SW1 and SW2. See the SWn_MODE fields of the GP_SWITCH_1 register
++      in the datasheet for the values. SW2 exists only on CS47L90,
++      CS47L91, CS47L92 and CS47L93. Which mode is right depends on what
++      the board connects to the switch.
++    $ref: /schemas/types.yaml#/definitions/uint32-array
++    minItems: 1
++    maxItems: 2
++    items:
++      minimum: 0
++      maximum: 3
++      default: 0
++
+   cirrus,max-channels-clocked:
+     description:
+       Maximum number of channels that I2S clocks will be generated
