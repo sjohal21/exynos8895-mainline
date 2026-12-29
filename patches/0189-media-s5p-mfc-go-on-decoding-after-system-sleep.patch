@@ -1,0 +1,84 @@
+From 9a398fd36d037c67f5e9020abf8b021cf62fe591 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:49:14 +0000
+Subject: [PATCH 189/189] media: s5p-mfc: go on decoding after system sleep
+
+System sleep waits for the running frame and does not start the next one.
+After the wake-up nothing starts it either: the driver only looks for work
+when a buffer is queued or a frame is done. If user space has queued all
+its buffers and waits for one to come back, it waits forever. The replies to
+the sleep and wake-up commands also clear the work bit of the last used
+context.
+
+Remember the waiting contexts and run them after the wake-up.
+
+In use on a Galaxy S8; sleeping in the middle of a video was not tested.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ .../media/platform/samsung/s5p-mfc/s5p_mfc.c  | 21 ++++++++++++++++++-
+ .../platform/samsung/s5p-mfc/s5p_mfc_common.h |  2 ++
+ 2 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+index 489dc907e..9f0f8b6b6 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+@@ -1538,6 +1538,9 @@ static int s5p_mfc_suspend(struct device *dev)
+ 		}
+ 	}
+ 
++	/* the replies to the sleep and wake-up commands clear a work bit */
++	m_dev->suspend_work_bits = m_dev->ctx_work_bits;
++
+ 	ret = s5p_mfc_sleep(m_dev);
+ 	if (ret) {
+ 		clear_bit(0, &m_dev->enter_suspend);
+@@ -1549,10 +1552,26 @@ static int s5p_mfc_suspend(struct device *dev)
+ static int s5p_mfc_resume(struct device *dev)
+ {
+ 	struct s5p_mfc_dev *m_dev = dev_get_drvdata(dev);
++	unsigned long flags;
++	int ret;
+ 
+ 	if (m_dev->num_inst == 0)
+ 		return 0;
+-	return s5p_mfc_wakeup(m_dev);
++
++	ret = s5p_mfc_wakeup(m_dev);
++	if (ret)
++		return ret;
++
++	/*
++	 * Go on with the work that was waiting. User space may have queued all
++	 * its buffers already, then nothing else starts the hardware again.
++	 */
++	spin_lock_irqsave(&m_dev->condlock, flags);
++	m_dev->ctx_work_bits |= m_dev->suspend_work_bits;
++	spin_unlock_irqrestore(&m_dev->condlock, flags);
++	s5p_mfc_hw_call(m_dev->mfc_ops, try_run, m_dev);
++
++	return 0;
+ }
+ #endif
+ 
+diff --git a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
+index 72258bd18..0542cfb9b 100644
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h
+@@ -287,6 +287,7 @@ struct s5p_mfc_priv_buf {
+  * @ctx:		array of driver contexts
+  * @curr_ctx:		number of the currently running context
+  * @ctx_work_bits:	used to mark which contexts are waiting for hardware
++ * @suspend_work_bits:	contexts that were waiting for hardware before system sleep
+  * @watchdog_cnt:	counter for the watchdog
+  * @watchdog_timer:	timer for the watchdog
+  * @watchdog_workqueue:	workqueue for the watchdog
+@@ -334,6 +335,7 @@ struct s5p_mfc_dev {
+ 	struct s5p_mfc_ctx *ctx[MFC_NUM_CONTEXTS];
+ 	int curr_ctx;
+ 	unsigned long ctx_work_bits;
++	unsigned long suspend_work_bits;
+ 	atomic_t watchdog_cnt;
+ 	struct timer_list watchdog_timer;
+ 	struct workqueue_struct *watchdog_workqueue;

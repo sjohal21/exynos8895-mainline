@@ -1,0 +1,29 @@
+From 8d474866740e456a58b9fb43d990e84cd1b4f506 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 20:08:30 +0000
+Subject: [PATCH 186/189] soc: samsung: exynos-usi: don't enable USIv1 clocks
+ again on resume
+
+They are enabled in probe and never disabled in suspend, so every resume
+added one more reference.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/soc/samsung/exynos-usi.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/soc/samsung/exynos-usi.c b/drivers/soc/samsung/exynos-usi.c
+index 5f7bdf3ba..1f2d1354b 100644
+--- a/drivers/soc/samsung/exynos-usi.c
++++ b/drivers/soc/samsung/exynos-usi.c
+@@ -333,6 +333,10 @@ static int __maybe_unused exynos_usi_resume_noirq(struct device *dev)
+ {
+ 	struct exynos_usi *usi = dev_get_drvdata(dev);
+ 
++	/* the clocks of a USIv1 block stay enabled from probe on */
++	if (usi->data->ver == USI_VER1)
++		return exynos_usi_set_sw_conf(usi, usi->mode);
++
+ 	return exynos_usi_configure(usi);
+ }
+ 

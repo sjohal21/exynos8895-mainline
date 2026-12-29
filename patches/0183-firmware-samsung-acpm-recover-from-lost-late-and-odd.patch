@@ -1,0 +1,170 @@
+From 6f0389293ee9c80eccbafd667b1b94719c330c72 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 15:23:23 +0000
+Subject: [PATCH 183/189] firmware: samsung: acpm: recover from lost, late and
+ odd responses
+
+A request that times out keeps its sequence number for good, also when the
+response still comes. After 63 of them every request on the channel fails
+with -EBUSY. A response with the number 0 is worse: it is left in the queue,
+so all later requests fail with -EIO. The channels carry the CPU and bus
+rates and the PMIC, and only a restart brings them back.
+
+Let a late response free the number, take back the numbers of all lost
+requests when none is left, and skip messages without a number.
+
+In use on a Galaxy S8. The fault itself was found by reading, not seen.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/firmware/samsung/exynos-acpm.c | 81 +++++++++++++++++++++++++-
+ 1 file changed, 78 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/firmware/samsung/exynos-acpm.c b/drivers/firmware/samsung/exynos-acpm.c
+index 674d9ce5c..e175fcf32 100644
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -150,12 +150,15 @@ struct acpm_queue {
+  * @rxcnt:	expected length of the response in 32-bit words.
+  * @completed:	flag indicating if the firmware response has been fully
+  *		processed.
++ * @abandoned:	the requester gave up; the response, if it still comes, only
++ *		frees the sequence number. Protected by the channel's @rx_lock.
+  */
+ struct acpm_rx_data {
+ 	u32 *cmd __counted_by_ptr(cmdcnt);
+ 	size_t cmdcnt;
+ 	size_t rxcnt;
+ 	bool completed;
++	bool abandoned;
+ };
+ 
+ #define ACPM_SEQNUM_MAX    64
+@@ -305,8 +308,16 @@ static int acpm_get_rx(struct acpm_chan *achan, const struct acpm_xfer *xfer,
+ 		val = readl(addr);
+ 
+ 		rx_seqnum = FIELD_GET(ACPM_PROTOCOL_SEQNUM, val);
+-		if (!rx_seqnum)
+-			return -EIO;
++		if (!rx_seqnum) {
++			/*
++			 * Not a response to any request. Skip it: left in the
++			 * queue it would fail all later requests too.
++			 */
++			dev_warn_ratelimited(achan->acpm->dev,
++					     "ch:%u message without sequence number: %#x\n",
++					     achan->id, val);
++			goto next;
++		}
+ 		/*
+ 		 * mssg seqnum starts with value 1, whereas the driver considers
+ 		 * the first mssg at index 0.
+@@ -314,6 +325,13 @@ static int acpm_get_rx(struct acpm_chan *achan, const struct acpm_xfer *xfer,
+ 		seqnum = rx_seqnum - 1;
+ 		rx_data = &achan->rx_data[seqnum];
+ 
++		if (rx_data->abandoned) {
++			/* Too late, nobody waits for it any more. */
++			rx_data->abandoned = false;
++			clear_bit_unlock(seqnum, achan->bitmap_seqnum);
++			goto next;
++		}
++
+ 		if (rx_data->rxcnt) {
+ 			if (rx_seqnum == tx_seqnum) {
+ 				__ioread32_copy(xfer->rxd, addr, xfer->rxcnt);
+@@ -350,6 +368,7 @@ static int acpm_get_rx(struct acpm_chan *achan, const struct acpm_xfer *xfer,
+ 				*native_match = true;
+ 		}
+ 
++next:
+ 		i = (i + 1) % achan->qlen;
+ 	} while (i != rx_front);
+ 
+@@ -359,6 +378,51 @@ static int acpm_get_rx(struct acpm_chan *achan, const struct acpm_xfer *xfer,
+ 	return 0;
+ }
+ 
++/**
++ * acpm_abandon_xfer() - give up waiting for a response.
++ * @achan:	ACPM channel info.
++ * @seqnum:	sequence number of the request.
++ *
++ * The sequence number stays taken, as the firmware may still answer. That
++ * answer then frees it.
++ *
++ * Return: true if the request was abandoned, false if its response has arrived
++ * in the meantime.
++ */
++static bool acpm_abandon_xfer(struct acpm_chan *achan, u32 seqnum)
++{
++	struct acpm_rx_data *rx_data = &achan->rx_data[seqnum - 1];
++
++	guard(mutex)(&achan->rx_lock);
++
++	if (rx_data->completed)
++		return false;
++
++	rx_data->abandoned = true;
++	return true;
++}
++
++/**
++ * acpm_reclaim_seqnums() - free the numbers of all abandoned requests.
++ * @achan:	ACPM channel info.
++ *
++ * Last resort for when every number is taken: responses that haven't come by
++ * now are lost.
++ */
++static void acpm_reclaim_seqnums(struct acpm_chan *achan)
++{
++	unsigned int i;
++
++	guard(mutex)(&achan->rx_lock);
++
++	for (i = 0; i < ACPM_SEQNUM_MAX - 1; i++) {
++		if (!achan->rx_data[i].abandoned)
++			continue;
++		achan->rx_data[i].abandoned = false;
++		clear_bit_unlock(i, achan->bitmap_seqnum);
++	}
++}
++
+ /**
+  * acpm_dequeue_by_polling() - RX dequeue by polling.
+  * @achan:	ACPM channel info.
+@@ -409,6 +473,13 @@ static int acpm_dequeue_by_polling(struct acpm_chan *achan,
+ 		usleep_range(20, 40);
+ 	} while (ktime_before(ktime_get(), timeout));
+ 
++	if (!acpm_abandon_xfer(achan, seqnum)) {
++		/* Another thread has just taken it from the queue. */
++		acpm_get_saved_rx(achan, xfer, seqnum);
++		clear_bit_unlock(seqnum - 1, achan->bitmap_seqnum);
++		return 0;
++	}
++
+ 	dev_err(dev, "Timeout! ch:%u s:%u bitmap:%lx.\n",
+ 		achan->id, seqnum, achan->bitmap_seqnum[0]);
+ 
+@@ -464,6 +535,8 @@ static int acpm_prepare_xfer(struct acpm_chan *achan,
+ 
+ 	bit = find_next_zero_bit(achan->bitmap_seqnum, size, bit);
+ 	if (bit >= size) {
++		if (bitmap_full(achan->bitmap_seqnum, size))
++			acpm_reclaim_seqnums(achan);
+ 		bit = find_first_zero_bit(achan->bitmap_seqnum, size);
+ 		if (bit >= size) {
+ 			dev_err_ratelimited(achan->acpm->dev,
+@@ -564,8 +637,10 @@ int acpm_do_xfer(struct acpm_handle *handle, const struct acpm_xfer *xfer)
+ 		writel(idx, achan->tx.front);
+ 
+ 		ret = mbox_send_message(achan->chan, (void *)&msg);
+-		if (ret < 0)
++		if (ret < 0) {
++			acpm_abandon_xfer(achan, achan->seqnum);
+ 			return ret;
++		}
+ 
+ 		mbox_client_txdone(achan->chan, 0);
+ 	}

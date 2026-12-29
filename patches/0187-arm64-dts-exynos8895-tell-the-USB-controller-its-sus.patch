@@ -1,0 +1,33 @@
+From c64a3251bce86be6bc3f92e123977a731b7c3a91 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:28:14 +0000
+Subject: [PATCH 187/189] arm64: dts: exynos8895: tell the USB controller its
+ suspend clock
+
+The controller counts its link timers (receiver detection, LFPS) in
+suspend clock periods, scaled by GCTL.PWRDNSCALE. The dwc3 core works the
+scale out from the "suspend" clock, but only the Exynos glue had it, so
+the register kept its reset value. Samsung's kernel sets it for 66 MHz.
+
+A wrong scale is a possible reason for the SuperSpeed link ending in
+Compliance. In use on a Galaxy S8 at high speed; SuperSpeed was not tested.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index 23423d5f9..0e4ea36e6 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -1886,6 +1886,9 @@ usbdrd: usb@10c00000 {
+ 			usbdrd_dwc3: usb@0 {
+ 				compatible = "snps,dwc3";
+ 				reg = <0x0 0x10000>;
++				/* the core scales its timers from this clock's rate */
++				clocks = <&cmu_fsys0 CLK_GOUT_FSYS0_USBTV_I_USB30DRD_SUSPEND_CLK>;
++				clock-names = "suspend";
+ 				interrupts = <GIC_SPI 337 IRQ_TYPE_LEVEL_HIGH>;
+ 				phys = <&usbdrd_phy 0>;
+ 				phy-names = "usb2-phy";

@@ -1,0 +1,47 @@
+From 071ce881e57aa35a7643f07afe4574b099d302f7 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:06:46 +0000
+Subject: [PATCH 188/189] Input: max77865-pmic - stop the motor for system
+ sleep
+
+An effect ends from a kernel timer. With the system asleep it doesn't run,
+and the motor would go on until the next wake-up.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/input/misc/max77865-pmic.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/drivers/input/misc/max77865-pmic.c b/drivers/input/misc/max77865-pmic.c
+index 9c2d81bb1..783418efe 100644
+--- a/drivers/input/misc/max77865-pmic.c
++++ b/drivers/input/misc/max77865-pmic.c
+@@ -248,6 +248,20 @@ static void max77865_shutdown(struct i2c_client *client)
+ 	regmap_write(chip->regmap, MAX77865_REG_LEDEN, 0);
+ }
+ 
++/* the end of an effect comes from a timer, which stands still in system sleep */
++static int max77865_suspend(struct device *dev)
++{
++	struct max77865 *chip = dev_get_drvdata(dev);
++
++	cancel_work_sync(&chip->work);
++	if (chip->running)
++		max77865_motor(chip, false);
++	chip->running = false;
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(max77865_pm_ops, max77865_suspend, NULL);
++
+ static const struct of_device_id max77865_of_match[] = {
+ 	{ .compatible = "maxim,max77865-pmic" },
+ 	{ }
+@@ -258,6 +272,7 @@ static struct i2c_driver max77865_driver = {
+ 	.driver = {
+ 		.name = "max77865-pmic",
+ 		.of_match_table = max77865_of_match,
++		.pm = pm_sleep_ptr(&max77865_pm_ops),
+ 	},
+ 	.probe = max77865_probe,
+ 	.shutdown = max77865_shutdown,
