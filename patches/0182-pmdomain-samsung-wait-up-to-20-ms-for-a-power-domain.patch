@@ -1,0 +1,105 @@
+From b4561a54786d63b383b18b0d6391e7c378a38a55 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 20 Dec 2026 18:02:33 +0000
+Subject: [PATCH 182/189] pmdomain: samsung: wait up to 20 ms for a power
+ domain
+
+On Exynos8895 the ABOX domain's power off timed out after 1 ms in
+suspend-to-idle ("Power domain abox disable failed" after 1164 us). The
+request was withdrawn and the domain reported on again, but the next
+register access in it, samsung_pinctrl_resume_noirq for 13e60000.pinctrl,
+hung the system.
+
+Poll for up to 20 ms instead.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/pmdomain/samsung/exynos-pm-domains.c | 59 +++++++++++---------
+ 1 file changed, 33 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/pmdomain/samsung/exynos-pm-domains.c b/drivers/pmdomain/samsung/exynos-pm-domains.c
+index 6d22d2797..8bc38ca99 100644
+--- a/drivers/pmdomain/samsung/exynos-pm-domains.c
++++ b/drivers/pmdomain/samsung/exynos-pm-domains.c
+@@ -19,6 +19,7 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/pm_runtime.h>
++#include <linux/ktime.h>
+ 
+ struct exynos_pm_domain_config {
+ 	/* Value for LOCAL_PWR_CFG and STATUS fields for each domain */
+@@ -38,41 +39,47 @@ static int exynos_pd_power(struct generic_pm_domain *domain, bool power_on)
+ {
+ 	struct exynos_pm_domain *pd;
+ 	void __iomem *base;
+-	u32 timeout, pwr;
++	u32 status, pwr;
++	ktime_t start;
++	s64 us;
+ 	char *op;
++	int ret;
+ 
+ 	pd = container_of(domain, struct exynos_pm_domain, pd);
+ 	base = pd->base;
+ 
+ 	pwr = power_on ? pd->local_pwr_cfg : 0;
++	start = ktime_get();
+ 	writel_relaxed(pwr, base);
+ 
+-	/* Wait max 1ms */
+-	timeout = 10;
+-
+-	while ((readl_relaxed(base + 0x4) & pd->local_pwr_cfg) != pwr) {
+-		if (!timeout) {
+-			op = (power_on) ? "enable" : "disable";
+-			pr_err("Power domain %s %s failed\n", domain->name, op);
+-			/*
+-			 * genpd keeps the domain on after a failed power off:
+-			 * withdraw the request, or the domain may still go
+-			 * off later, under devices that are then used
+-			 * without powering it on.
+-			 */
+-			if (!power_on) {
+-				writel_relaxed(pd->local_pwr_cfg, base);
+-				if (readl_relaxed_poll_timeout_atomic(base + 0x4, pwr,
+-						(pwr & pd->local_pwr_cfg) == pd->local_pwr_cfg,
+-						10, 10000))
+-					pr_err("Power domain %s stuck: status %#x\n",
+-					       domain->name, pwr);
+-			}
+-			return -ETIMEDOUT;
++	/*
++	 * 1 ms is not always enough: the ABOX domain on Exynos8895 has been
++	 * seen to miss it, and a power off that times out half way can leave
++	 * the domain unusable. Wait up to 20 ms.
++	 */
++	ret = readl_relaxed_poll_timeout(base + 0x4, status,
++					 (status & pd->local_pwr_cfg) == pwr,
++					 20, 20000);
++	us = ktime_us_delta(ktime_get(), start);
++	op = power_on ? "enable" : "disable";
++	if (ret) {
++		pr_err("Power domain %s %s failed after %lld us\n",
++		       domain->name, op, us);
++		/*
++		 * genpd keeps the domain on after a failed power off:
++		 * withdraw the request, or the domain may still go
++		 * off later, under devices that are then used
++		 * without powering it on.
++		 */
++		if (!power_on) {
++			writel_relaxed(pd->local_pwr_cfg, base);
++			if (readl_relaxed_poll_timeout_atomic(base + 0x4, pwr,
++					(pwr & pd->local_pwr_cfg) == pd->local_pwr_cfg,
++					10, 10000))
++				pr_err("Power domain %s stuck: status %#x\n",
++				       domain->name, pwr);
+ 		}
+-		timeout--;
+-		cpu_relax();
+-		usleep_range(80, 100);
++		return -ETIMEDOUT;
+ 	}
+ 
+ 	return 0;

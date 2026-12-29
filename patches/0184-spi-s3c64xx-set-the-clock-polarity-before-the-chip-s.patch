@@ -1,0 +1,102 @@
+From ac07e55cf95441ba6a5dec1fd0d02775dc377f94 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Fri, 25 Dec 2026 11:59:31 +0000
+Subject: [PATCH 184/189] spi: s3c64xx: set the clock polarity before the chip
+ select
+
+The driver writes the polarity and phase in transfer_one(), after the SPI
+core has asserted a chip select GPIO, and only if the speed or the word
+size changed. If the level of the idle clock changes there, the device sees
+a clock edge while it is selected, and the first message is lost.
+
+That happens on the Exynos8895 after every suspend-to-RAM: the controller
+loses its registers, so its clock idles low until the first transfer of a
+mode 3 device. On the Galaxy S8 the lost message is the one that tells the
+sensor hub that the system is awake again, and it sends no more samples.
+
+Set both in prepare_message(), which comes before the chip select. This
+also covers two devices on one bus with the same speed but different modes.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/spi/spi-s3c64xx.c | 53 ++++++++++++++++++++++++++++-----------
+ 1 file changed, 39 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/spi/spi-s3c64xx.c b/drivers/spi/spi-s3c64xx.c
+index 9977712e3..e89907b64 100644
+--- a/drivers/spi/spi-s3c64xx.c
++++ b/drivers/spi/spi-s3c64xx.c
+@@ -694,6 +694,38 @@ static int s3c64xx_wait_for_pio(struct s3c64xx_spi_driver_data *sdd,
+ 	return 0;
+ }
+ 
++static void s3c64xx_spi_set_mode(struct s3c64xx_spi_driver_data *sdd, u32 mode)
++{
++	void __iomem *regs = sdd->regs;
++	u32 ch_cfg, val, clk_cfg = 0;
++
++	ch_cfg = readl(regs + S3C64XX_SPI_CH_CFG);
++	val = ch_cfg & ~(S3C64XX_SPI_CH_SLAVE |
++			 S3C64XX_SPI_CPOL_L |
++			 S3C64XX_SPI_CPHA_B);
++
++	if (mode & SPI_CPOL)
++		val |= S3C64XX_SPI_CPOL_L;
++
++	if (mode & SPI_CPHA)
++		val |= S3C64XX_SPI_CPHA_B;
++
++	if (val == ch_cfg)
++		return;
++
++	/* Disable Clock */
++	if (!sdd->port_conf->clk_from_cmu) {
++		clk_cfg = readl(regs + S3C64XX_SPI_CLK_CFG);
++		writel(clk_cfg & ~S3C64XX_SPI_ENCLK_ENABLE,
++		       regs + S3C64XX_SPI_CLK_CFG);
++	}
++
++	writel(val, regs + S3C64XX_SPI_CH_CFG);
++
++	if (!sdd->port_conf->clk_from_cmu)
++		writel(clk_cfg, regs + S3C64XX_SPI_CLK_CFG);
++}
++
+ static int s3c64xx_spi_config(struct s3c64xx_spi_driver_data *sdd)
+ {
+ 	void __iomem *regs = sdd->regs;
+@@ -708,20 +740,6 @@ static int s3c64xx_spi_config(struct s3c64xx_spi_driver_data *sdd)
+ 		writel(val, regs + S3C64XX_SPI_CLK_CFG);
+ 	}
+ 
+-	/* Set Polarity and Phase */
+-	val = readl(regs + S3C64XX_SPI_CH_CFG);
+-	val &= ~(S3C64XX_SPI_CH_SLAVE |
+-			S3C64XX_SPI_CPOL_L |
+-			S3C64XX_SPI_CPHA_B);
+-
+-	if (sdd->cur_mode & SPI_CPOL)
+-		val |= S3C64XX_SPI_CPOL_L;
+-
+-	if (sdd->cur_mode & SPI_CPHA)
+-		val |= S3C64XX_SPI_CPHA_B;
+-
+-	writel(val, regs + S3C64XX_SPI_CH_CFG);
+-
+ 	/* Set Channel & DMA Mode */
+ 	val = readl(regs + S3C64XX_SPI_MODE_CFG);
+ 	val &= ~(S3C64XX_SPI_MODE_BUS_TSZ_MASK
+@@ -780,6 +798,13 @@ static int s3c64xx_spi_prepare_message(struct spi_controller *host,
+ 	struct spi_device *spi = msg->spi;
+ 	struct s3c64xx_spi_csinfo *cs = spi->controller_data;
+ 
++	/*
++	 * The idle level of the clock has to be right before the core asserts
++	 * the chip select: a change after that is a clock edge for the device.
++	 * The registers are reset in system sleep.
++	 */
++	s3c64xx_spi_set_mode(sdd, spi->mode);
++
+ 	/* Configure feedback delay */
+ 	if (!cs)
+ 		/* No delay if not defined */

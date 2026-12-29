@@ -1,0 +1,70 @@
+From 64b36c27bd855bec2f0281e38b66c614b984b338 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 20:05:46 +0000
+Subject: [PATCH 185/189] i2c: exynos5: hold the Exynos8895 controller in reset
+ during system sleep
+
+A controller which was set up on resume but hasn't transferred anything
+since keeps requesting its clock, and the firmware call for system sleep
+never returns. On the Galaxy S8 these are the buses of the two camera
+lens actuators. The vendor kernel does the same (I2C_SAMSUNG_HWACG).
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/i2c/busses/i2c-exynos5.c | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/drivers/i2c/busses/i2c-exynos5.c b/drivers/i2c/busses/i2c-exynos5.c
+index 3adb456cf..76ae065cf 100644
+--- a/drivers/i2c/busses/i2c-exynos5.c
++++ b/drivers/i2c/busses/i2c-exynos5.c
+@@ -990,12 +990,38 @@ static void exynos5_i2c_remove(struct platform_device *pdev)
+ static int exynos5_i2c_suspend_noirq(struct device *dev)
+ {
+ 	struct exynos5_i2c *i2c = dev_get_drvdata(dev);
++	int ret;
+ 
+ 	i2c_mark_adapter_suspended(&i2c->adap);
++
++	/*
++	 * A controller which was set up but hasn't transferred anything since
++	 * keeps requesting its clock. The Exynos8895 can't enter system sleep
++	 * then: the firmware waits for the clock to stop, for good. Hold it in
++	 * reset, as the vendor kernel does.
++	 */
++	if (i2c->variant->hw == I2C_TYPE_EXYNOS8895) {
++		ret = clk_enable(i2c->pclk);
++		if (ret)
++			goto err_resumed;
++		ret = clk_enable(i2c->clk);
++		if (ret) {
++			clk_disable(i2c->pclk);
++			goto err_resumed;
++		}
++		writel(HSI2C_SW_RST, i2c->regs + HSI2C_CTL);
++		clk_disable(i2c->clk);
++		clk_disable(i2c->pclk);
++	}
++
+ 	clk_unprepare(i2c->clk);
+ 	clk_unprepare(i2c->pclk);
+ 
+ 	return 0;
++
++err_resumed:
++	i2c_mark_adapter_resumed(&i2c->adap);
++	return ret;
+ }
+ 
+ static int exynos5_i2c_resume_noirq(struct device *dev)
+@@ -1011,6 +1037,10 @@ static int exynos5_i2c_resume_noirq(struct device *dev)
+ 	if (ret)
+ 		goto err_pclk;
+ 
++	/* s2idle keeps the registers: release the reset set in suspend */
++	if (i2c->variant->hw == I2C_TYPE_EXYNOS8895)
++		writel(0, i2c->regs + HSI2C_CTL);
++
+ 	ret = exynos5_hsi2c_clock_setup(i2c);
+ 	if (ret)
+ 		goto err_clk;
