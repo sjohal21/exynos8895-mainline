@@ -53,7 +53,7 @@
 CONFIG_ARCH_EXYNOS=y
 CONFIG_LOCALVERSION="-exynos8895"
 # CONFIG_LOCALVERSION_AUTO is not set
-CONFIG_CMDLINE="console=tty0 loglevel=4 panic=10 pstore.compress=none clk_ignore_unused pd_ignore_unused"
+CONFIG_CMDLINE="console=tty0 loglevel=4 panic=10 pstore.compress=none clk_ignore_unused pd_ignore_unused mem_sleep_default=s2idle"
 CONFIG_CMDLINE_FORCE=y
 CONFIG_BLK_DEV_INITRD=y
 CONFIG_INITRAMFS_COMPRESSION_GZIP=y
@@ -198,3 +198,6 @@ CONFIG_CRYPTO_DES=y
 
 # minimum CPU clocks while a finger is on the screen
 CONFIG_EXYNOS8895_TOUCH_BOOST=y
+
+# suspend-to-RAM ("deep" in /sys/power/mem_sleep)
+CONFIG_EXYNOS8895_SLEEP=y

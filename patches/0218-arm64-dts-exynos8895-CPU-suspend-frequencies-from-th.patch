@@ -1,0 +1,39 @@
+From 3e95ab2f0c2cf8fe1e1a44a16b373d8b82460c24 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sat, 28 Nov 2026 12:48:47 +0000
+Subject: [PATCH 218/227] arm64: dts: exynos8895: CPU suspend frequencies from
+ the ECT resume levels
+
+Samsung's cpufreq driver pins each CPU domain at its "resume frequency"
+over system suspend: 1053 MHz for the Cortex-A53 cores (the ECT's DVFS
+resume level) and 1066 MHz for the big ones (the ECT's voltage table
+overrides the 1469 MHz of its DVFS block). Mark those OPPs opp-suspend,
+so cpufreq-dt does the same.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index 32594bf43..62cb7fb8b 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -223,6 +223,8 @@ opp-962000000 {
+ 
+ 		opp-1066000000 {
+ 			opp-hz = /bits/ 64 <1066000000>;
++			/* vendor ECT resume level: cpufreq-dt holds it over system suspend */
++			opp-suspend;
+ 			opp-peak-kBps = <8736000>;
+ 			clock-latency-ns = <2666667>;
+ 		};
+@@ -319,6 +321,8 @@ opp-949000000 {
+ 
+ 		opp-1053000000 {
+ 			opp-hz = /bits/ 64 <1053000000>;
++			/* vendor ECT resume level: cpufreq-dt holds it over system suspend */
++			opp-suspend;
+ 			opp-peak-kBps = <13520000>;
+ 			clock-latency-ns = <2666667>;
+ 		};

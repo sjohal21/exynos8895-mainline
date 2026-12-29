@@ -1,0 +1,67 @@
+From 0500b13f3c4eb71da7e704430b675c24b5961c3a Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:19:01 +0000
+Subject: [PATCH 226/227] soc: samsung: exynos8895-sleep: log which pin ended
+ the sleep
+
+WAKEUP_STAT only says that an external interrupt did it. Samsung's kernel
+logs the pending pins too. Useful for the sleeps that turn back early.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/soc/samsung/exynos8895-sleep.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/soc/samsung/exynos8895-sleep.c b/drivers/soc/samsung/exynos8895-sleep.c
+index a76471035..ecc51e3dd 100644
+--- a/drivers/soc/samsung/exynos8895-sleep.c
++++ b/drivers/soc/samsung/exynos8895-sleep.c
+@@ -53,6 +53,7 @@ struct seq_state {
+ 
+ #define PMU_BASE			0x16480000
+ #define PMU_WAKEUP_STAT			0x0600
++#define PMU_EINT_WAKEUP_MASK		0x060c
+ #define PMU_INFORM2			0x0808
+ #define PMU_DEBUG			0x0a00
+ #define PMU_DEBUG_CLKOUT_DISABLE	BIT(0)
+@@ -63,6 +64,10 @@ struct seq_state {
+ #define PMU_PAD_RET_LPDDR4_SLEEP	BIT(29)
+ #define NR_CORES			8
+ 
++/* pending external wake-up interrupts, 8 to a register: gpa0 to gpa3 */
++#define EINT_PEND_BASE			0x164b0a00
++#define NR_EINT_PEND			4
++
+ /* PSCI 0.2 power state: affinity level 3 */
+ #define PSCI_STATE_SYSTEM_SLEEP		(3 << 24)
+ 
+@@ -184,6 +189,7 @@ static struct {
+ static unsigned int nr_bases;
+ 
+ static void __iomem *pmu;
++static void __iomem *eint_pend;
+ static void __iomem *cmu_va[ARRAY_SIZE(cmu_sleep)];
+ static void __iomem *uart_va[ARRAY_SIZE(uarts)];
+ static struct seq_state save_state[ARRAY_SIZE(save_sleep)];
+@@ -575,6 +581,11 @@ static int exynos8895_sleep_enter(suspend_state_t state)
+ 	dev_info(sleep_dev, "%s, WAKEUP_STAT %#x\n",
+ 		 dry_run ? "dry run" : early ? "early wake-up" : "woke from SLEEP",
+ 		 readl_relaxed(pmu + PMU_WAKEUP_STAT));
++	/* pinctrl hasn't resumed yet: these still tell what woke the system */
++	dev_info(sleep_dev, "wake-up pins pending: %#x %#x %#x %#x, masked %#x\n",
++		 readl_relaxed(eint_pend), readl_relaxed(eint_pend + 4),
++		 readl_relaxed(eint_pend + 8), readl_relaxed(eint_pend + 12),
++		 readl_relaxed(pmu + PMU_EINT_WAKEUP_MASK));
+ 
+ 	return 0;
+ }
+@@ -684,6 +695,9 @@ static int exynos8895_sleep_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "mapping the sequences failed\n");
+ 	pmu = seq_va(PMU_BASE);
++	eint_pend = devm_ioremap(dev, EINT_PEND_BASE, NR_EINT_PEND * 4);
++	if (!eint_pend)
++		return -ENOMEM;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(cmu_sleep); i++) {
+ 		cmu_va[i] = devm_ioremap(dev, cmu_sleep[i].pa, 4);
