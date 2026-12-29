@@ -1,0 +1,59 @@
+From 03a288288a6bbecb8d57ae8f959010fcc9714a9a Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:51:09 +0000
+Subject: [PATCH 178/180] mmc: dw_mmc-exynos: read timings for SDR50 and SDR104
+
+One timing is used for all single data rate speeds. Samsung's kernel has a
+drive phase of its own for SDR50 and SDR104 on the Exynos8895. Read both
+from optional properties, and keep the tuned sample point over later
+set_ios calls. Without the properties nothing changes.
+
+Tested on a Galaxy S8 with an SDR104 card.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/mmc/host/dw_mmc-exynos.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/drivers/mmc/host/dw_mmc-exynos.c b/drivers/mmc/host/dw_mmc-exynos.c
+index 03908d57d..1e281a4e6 100644
+--- a/drivers/mmc/host/dw_mmc-exynos.c
++++ b/drivers/mmc/host/dw_mmc-exynos.c
+@@ -38,6 +38,8 @@ struct dw_mci_exynos_priv_data {
+ 	u8				ciu_div;
+ 	u32				sdr_timing;
+ 	u32				ddr_timing;
++	u32				sdr50_timing;
++	u32				sdr104_timing;
+ 	u32				hs400_timing;
+ 	u32				tuned_sample;
+ 	u32				cur_speed;
+@@ -350,6 +352,13 @@ static void dw_mci_exynos_set_ios(struct dw_mci *host, struct mmc_ios *ios)
+ 		break;
+ 	case MMC_TIMING_UHS_SDR104:
+ 	case MMC_TIMING_UHS_SDR50:
++		clksel = timing == MMC_TIMING_UHS_SDR104 ? priv->sdr104_timing :
++							   priv->sdr50_timing;
++		if (clksel) {
++			/* keep the tuned sample point: the core sets this again */
++			clksel = SDMMC_CLKSEL_UP_SAMPLE(clksel, priv->tuned_sample);
++			break;
++		}
+ 		clksel = (priv->sdr_timing & 0xfff8ffff) |
+ 			(priv->ciu_div << 16);
+ 		break;
+@@ -412,6 +421,14 @@ static int dw_mci_exynos_parse_dt(struct dw_mci *host)
+ 
+ 	priv->ddr_timing = SDMMC_CLKSEL_TIMING(timing[0], timing[1], div);
+ 
++	/* optional, for SoCs that need another drive phase at UHS-I speeds */
++	if (!of_property_read_u32_array(np, "samsung,dw-mshc-sdr50-timing",
++					timing, 2))
++		priv->sdr50_timing = SDMMC_CLKSEL_TIMING(timing[0], timing[1], div);
++	if (!of_property_read_u32_array(np, "samsung,dw-mshc-sdr104-timing",
++					timing, 2))
++		priv->sdr104_timing = SDMMC_CLKSEL_TIMING(timing[0], timing[1], div);
++
+ 	ret = of_property_read_u32_array(np,
+ 			"samsung,dw-mshc-hs400-timing", timing, 2);
+ 	if (!ret && of_property_read_u32(np,

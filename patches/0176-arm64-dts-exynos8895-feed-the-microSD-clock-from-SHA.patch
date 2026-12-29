@@ -1,0 +1,30 @@
+From e19a4a454501fdbee1d4785eae900b7db302656d Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:51:09 +0000
+Subject: [PATCH 176/180] arm64: dts: exynos8895: feed the microSD clock from
+ SHARED2
+
+Samsung's kernel divides the card clock from SHARED2 (800 MHz), which gives
+the full 50, 100 and 200 MHz after the controller's divider of 4. SHARED4
+(667 MHz) only allows 41.6, 83 and 166 MHz.
+
+Tested on a Galaxy S8 together with UHS-I.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index 23423d5f9..5c0d2cffc 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -1993,7 +1993,7 @@ mmc: mmc@11500000 {
+ 				     "samsung,exynos7-dw-mshc-smu";
+ 			reg = <0x11500000 0x2000>;
+ 			assigned-clocks = <&cmu_top CLK_MOUT_CMU_FSYS1_MMC_CARD>;
+-			assigned-clock-parents = <&cmu_top CLK_FOUT_SHARED4_PLL>;
++			assigned-clock-parents = <&cmu_top CLK_FOUT_SHARED2_PLL>;
+ 			clocks = <&cmu_fsys1 CLK_GOUT_FSYS1_MMC_CARD_I_ACLK>,
+ 				 <&cmu_fsys1 CLK_GOUT_FSYS1_MMC_CARD_SDCLKIN>;
+ 			clock-names = "biu", "ciu";

@@ -1,0 +1,47 @@
+From 41883d5872b2fbdd9db6fc83f24b59c6256935b5 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:51:09 +0000
+Subject: [PATCH 180/180] arm64: dts: exynos8895-dream: enable UHS-I for the
+ microSD slot
+
+Enable SDR50 and SDR104 with Samsung's drive phases. The switch to 1.8 V
+goes through LDO2, which the slot already uses.
+
+Tested on a Galaxy S8: 46-58 MB/s with SDR104, 17-19 MB/s before; the
+checksums matched, no bus errors, 15 suspends with the card mounted.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+index 6c8e58016..d3b6a4ed7 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+@@ -360,7 +360,7 @@ &decon {
+ 	status = "okay";
+ };
+ 
+-/* microSD. No UHS yet, the card stays at 3.3 V signalling. */
++/* microSD, up to UHS-I SDR104 */
+ &mmc {
+ 	pinctrl-0 = <&sd2_clk &sd2_cmd &sd2_bus1 &sd2_bus4 &sd2_cd>;
+ 	pinctrl-names = "default";
+@@ -371,12 +371,16 @@ &mmc {
+ 	cd-gpios = <&gpa1 5 GPIO_ACTIVE_LOW>;
+ 	clock-frequency = <800000000>;
+ 	disable-wp;
++	sd-uhs-sdr50;
++	sd-uhs-sdr104;
+ 	vmmc-supply = <&sd_vmmc>;
+ 	vqmmc-supply = <&sd_vqmmc>;
+ 
+ 	samsung,dw-mshc-ciu-div = <3>;
+ 	samsung,dw-mshc-ddr-timing = <1 2>;
+ 	samsung,dw-mshc-sdr-timing = <0 2>;
++	samsung,dw-mshc-sdr50-timing = <2 4>;
++	samsung,dw-mshc-sdr104-timing = <0 3>;
+ 
+ 	status = "okay";
+ };

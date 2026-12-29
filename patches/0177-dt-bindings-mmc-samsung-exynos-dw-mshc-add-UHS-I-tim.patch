@@ -1,0 +1,52 @@
+From 237b692beb3688d2fc753124e31d0d78b439e578 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Thu, 24 Dec 2026 13:51:08 +0000
+Subject: [PATCH 177/180] dt-bindings: mmc: samsung,exynos-dw-mshc: add UHS-I
+ timings
+
+The Exynos8895 phones need another drive phase for SDR50 and SDR104 than
+for the slower speeds. Add optional properties for them, in the format of
+the existing timing properties.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ .../bindings/mmc/samsung,exynos-dw-mshc.yaml  | 26 +++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/mmc/samsung,exynos-dw-mshc.yaml b/Documentation/devicetree/bindings/mmc/samsung,exynos-dw-mshc.yaml
+index 223fcc9f6..ad4a6aa84 100644
+--- a/Documentation/devicetree/bindings/mmc/samsung,exynos-dw-mshc.yaml
++++ b/Documentation/devicetree/bindings/mmc/samsung,exynos-dw-mshc.yaml
+@@ -107,6 +107,32 @@ properties:
+       phase shift value in receive mode for single data rate mode operation.
+       See also samsung,dw-mshc-hs400-timing property.
+ 
++  samsung,dw-mshc-sdr50-timing:
++    $ref: /schemas/types.yaml#/definitions/uint32-array
++    items:
++      - description: CIU clock phase shift value for tx mode
++        minimum: 0
++        maximum: 7
++      - description: CIU clock phase shift value for rx mode
++        minimum: 0
++        maximum: 7
++    description:
++      The CIU clock phase shift values for UHS-I SDR50. If missing, values from
++      samsung,dw-mshc-sdr-timing are used.
++
++  samsung,dw-mshc-sdr104-timing:
++    $ref: /schemas/types.yaml#/definitions/uint32-array
++    items:
++      - description: CIU clock phase shift value for tx mode
++        minimum: 0
++        maximum: 7
++      - description: CIU clock phase shift value for rx mode
++        minimum: 0
++        maximum: 7
++    description:
++      The CIU clock phase shift values for UHS-I SDR104. If missing, values from
++      samsung,dw-mshc-sdr-timing are used.
++
+   samsung,read-strobe-delay:
+     $ref: /schemas/types.yaml#/definitions/uint32
+     description:
