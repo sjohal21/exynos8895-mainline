@@ -1,0 +1,900 @@
+From a7dfb3392d2fe256fea664cc67d217676c42b0c6 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 28 Dec 2026 23:14:47 +0000
+Subject: [PATCH] drm/exynos: decon8895: add DPU SysMMU, VGF0 primary and G0
+ overlay
+
+Enable the Exynos 8895 DPU System MMUs (sysmmu_dpu0 and sysmmu_dpu1) and
+expose two DRM planes on DECON-F so compositors can scan out non-contiguous
+Panfrost client buffers directly and place an overlay above the primary:
+
+- Add sysmmu_dpu0 (0x12900000, SPI 152) and sysmmu_dpu1 (0x12910000, SPI 155)
+  to exynos8895.dtsi, wire iommus and the dpp_g0 / idma_vgf0 / dpp_vgf0
+  register blocks into &decon, and drop the 214 MHz DISP clock cap that
+  was sized for a single layer.
+- Reserve a 1:1 IOMMU mapping for cont_splash_mem (0xcc000000) via
+  iommu-addresses and memory-region on &decon (matching upstream Exynos7870)
+  so S-Boot's active WIN5/G0 scanout continues without faulting when
+  sysmmu_dpu1 is enabled before decon8895_probe() runs, and across
+  deep-sleep cold starts.
+- Wire per-plane format_modifiers into exynos_drm_plane.c (assigning
+  exynos_plane->config before drm_universal_plane_init() and restricting
+  AFBC YTR to ABGR8888/XBGR8888 per the ARM AFBC specification) and allow
+  non-linear modifiers in exynos_drm_fb.c.
+- Move the primary plane (zpos=0) to WIN0 -> IDMA_VGF0 (port 0, LINEAR by
+  default with optional exynosdrm.afbc=1 module parameter) and expose WIN5 ->
+  IDMA_G0 (port 1, LINEAR) as an overlay plane (zpos=1) with window position,
+  alpha/blend configuration, and per-plane memory bandwidth scaling.
+
+Tested on Galaxy S8 (SM-G950F, dreamlte): clean boot with 0 SysMMU faults,
+0 underflows, SYSMMU0/1 active (0x5), WIN0/VGF0 scanning IOMMU IOVAs,
+unlocked Plasma Mobile desktop verified visually before and after 2x s2idle
+and 2x deep sleep (cold_starts=2, 0 DSI/vblank timeouts).
+
+Co-Authored-By: Gemini <noreply@google.com>
+---
+ .../dts/exynos/exynos8895-dream-common.dtsi   |   2 +
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi    |  28 +-
+ drivers/gpu/drm/exynos/exynos8895_drm_decon.c | 488 ++++++++++++++++--
+ drivers/gpu/drm/exynos/exynos_drm_drv.h       |   1 +
+ drivers/gpu/drm/exynos/exynos_drm_fb.c        |   4 +-
+ drivers/gpu/drm/exynos/exynos_drm_plane.c     |  51 +-
+ 6 files changed, 535 insertions(+), 39 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+index 345362e6c..2e564ced0 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dream-common.dtsi
+@@ -90,6 +90,7 @@ seclog@c0000000 {
+ 
+ 		cont_splash_mem: framebuffer@cc000000 {
+ 			reg = <0 0xcc000000 (1440 * 2960 * 4)>;
++			iommu-addresses = <&decon 0xcc000000 (1440 * 2960 * 4)>;
+ 			no-map;
+ 		};
+ 
+@@ -363,6 +364,7 @@ &adc {
+ 
+ /* width-mm and height-mm per board */
+ &decon {
++	memory-region = <&cont_splash_mem>;
+ 	status = "okay";
+ };
+ 
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index 346051226..821876171 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -2070,17 +2070,41 @@ syscon_dpu: syscon@12820000 {
+ 			reg = <0x12820000 0x2000>;
+ 		};
+ 
++		sysmmu_dpu0: iommu@12900000 {
++			compatible = "samsung,exynos-sysmmu";
++			reg = <0x12900000 0x10000>;
++			interrupts = <GIC_SPI 152 IRQ_TYPE_LEVEL_HIGH>;
++			/* CMU_DPU0 gates are left running by the bootloader (HWACG) */
++			clocks = <&oscclk>;
++			clock-names = "sysmmu";
++			#iommu-cells = <0>;
++		};
++
++		sysmmu_dpu1: iommu@12910000 {
++			compatible = "samsung,exynos-sysmmu";
++			reg = <0x12910000 0x10000>;
++			interrupts = <GIC_SPI 155 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&oscclk>;
++			clock-names = "sysmmu";
++			#iommu-cells = <0>;
++		};
++
+ 		decon: display-controller@12860000 {
+ 			compatible = "samsung,exynos8895-decon";
+ 			reg = <0x12860000 0x10000>,
+ 			      <0x128b1000 0x1000>,
+-			      <0x12870000 0x100>;
+-			reg-names = "decon", "idma", "dsim";
++			      <0x12870000 0x100>,
++			      <0x12851000 0x1000>,
++			      <0x128b5000 0x1000>,
++			      <0x12855000 0x1000>;
++			reg-names = "decon", "idma", "dsim",
++				    "dpp_g0", "idma_vgf0", "dpp_vgf0";
+ 			/* the D-PHY LP mux, DL mux, MIPI PHY control and TE select */
+ 			samsung,sysreg = <&syscon_dpu 0x1000>;
+ 			interrupts = <GIC_SPI 142 IRQ_TYPE_LEVEL_HIGH>,
+ 				     <GIC_SPI 143 IRQ_TYPE_LEVEL_HIGH>,
+ 				     <GIC_SPI 144 IRQ_TYPE_LEVEL_HIGH>;
++			iommus = <&sysmmu_dpu0>, <&sysmmu_dpu1>;
+ 			interconnects = <&bus_int &bus_mif>;
+ 			status = "disabled";
+ 		};
+diff --git a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+index 8ca49daed..1dda89d2b 100644
+--- a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+@@ -30,11 +30,14 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/soc/samsung/exynos-pmu.h>
+ #include <linux/unaligned.h>
+ 
++#include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
++#include <drm/drm_blend.h>
+ #include <drm/drm_color_mgmt.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
+@@ -63,8 +66,38 @@
+ #define DECON_BLENDER_BG_IMAGE_SIZE_0	0x0200
+ #define DECON_DATA_PATH_CONTROL_0	0x0214
+ #define WIN_EN_F(w)			BIT(4 * (w))
++#define WIN_EN_ALL_MASK			(WIN_EN_F(0) | WIN_EN_F(1) | WIN_EN_F(2) | \
++					 WIN_EN_F(3) | WIN_EN_F(4) | WIN_EN_F(5))
++#define DECON_DATA_PATH_CONTROL_1	0x0218
++#define WIN_CHMAP_F(w, ch)		(((ch) & 0x7) << (4 * (w)))
++#define WIN_CHMAP_MASK(w)		(0x7 << (4 * (w)))
++
++/* DECON per-window blender registers (vendor regs-decon.h) */
++#define WIN_CONTROL_0(w)		(0x1000 + ((w) * 0x30))
++#define WIN_ALPHA1_F(v)			(((v) & 0xff) << 24)
++#define WIN_ALPHA0_F(v)			(((v) & 0xff) << 16)
++#define WIN_FUNC_F(v)			(((v) & 0xf) << 8)
++#define WIN_ALPHA_MULT_SRC_SEL_AF	2
++#define PD_FUNC_COPY			0x1
++#define PD_FUNC_USER_DEFINED		0xd
++#define WIN_CONTROL_1(w)		(0x1004 + ((w) * 0x30))
++#define WIN_COEF(fgd, bgd, fga, bga)	(((fgd) << 24) | ((bgd) << 16) | ((fga) << 8) | (bga))
++#define BND_COEF_ZERO			0x0
++#define BND_COEF_ONE			0x1
++#define BND_COEF_AF			0x2
++#define BND_COEF_1_M_AF			0x3
++#define BND_COEF_PLANE_ALPHA0		0x6
++#define BND_COEF_ALPHA_MULT		0xa
++#define BND_COEF_1_M_ALPHA_MULT		0xb
++#define WIN_START_POSITION(w)		(0x1008 + ((w) * 0x30))
++#define WIN_END_POSITION(w)		(0x100c + ((w) * 0x30))
++#define WIN_START_TIME_CONTROL(w)	(0x1018 + ((w) * 0x30))
++#define WIN_PIXEL_COUNT(w)		(0x101c + ((w) * 0x30))
++#define WIN_POS(x, y)			((((y) & 0x3fff) << 16) | ((x) & 0x3fff))
+ 
+ /* IDMA registers */
++#define IDMA_ENABLE			0x0000
++#define IDMA_ALL_CLOCK_GATE_EN_MASK	(0x3 << 9)
+ #define IDMA_IN_CON			0x0008
+ #define IDMA_IMG_FORMAT_MASK		GENMASK(15, 11)
+ #define IDMA_IMG_FORMAT(f)		((f) << 11)
+@@ -72,12 +105,39 @@
+ #define IDMA_FMT_ABGR8888		1
+ #define IDMA_FMT_XRGB8888		4
+ #define IDMA_FMT_XBGR8888		5
++#define IDMA_AFBC_EN			BIT(7)
++#define IDMA_OUT_CON			0x000c
++#define IDMA_OUT_FRAME_ALPHA(v)		(((v) & 0xff) << 24)
+ #define IDMA_SRC_SIZE			0x0010
+ #define IDMA_SRC_OFFSET			0x0014
+ #define IDMA_IMG_SIZE			0x0018
++#define IDMA_IN_QOS_LUT07_00		0x0034
++#define IDMA_IN_QOS_LUT15_08		0x0038
+ #define IDMA_IN_BASE_ADDR_Y		0x0040
++#define IDMA_IN_BASE_ADDR_C		0x0044
++#define IDMA_DYNAMIC_GATING_EN		0x0058
++#define IDMA_DG_EN_ALL			0x7f
+ #define IDMA_SIZE(w, h)			(((h) << 16) | (w))
+ 
++/* DPP registers (vendor regs-dpp.h) */
++#define DPP_ENABLE			0x0000
++#define DPP_ALL_CLOCK_GATE_EN_MASK	(0x7 << 8)
++#define DPP_IN_CON			0x0008
++#define DPP_IMG_FORMAT_MASK		BIT(11)
++#define DPP_ALPHA_SEL			BIT(10)
++#define DPP_IMG_SIZE			0x0018
++#define DPP_SCALED_IMG_SIZE		0x002c
++#define DPP_MAIN_H_RATIO		0x0044
++#define DPP_MAIN_V_RATIO		0x0048
++#define DPP_H_COEF(n, s, x)		(0x290 + (n) * 0x4 + (s) * 0x24 + (x) * 0x200)
++#define DPP_V_COEF(n, s, x)		(0x200 + (n) * 0x4 + (s) * 0x24 + (x) * 0x200)
++#define DPP_DYNAMIC_GATING_EN		0x0a54
++#define DPP_DG_EN_ALL			0x5f
++
++/* DPU channel IDs for DECON_DATA_PATH_CONTROL_1 (vendor helper.c) */
++#define DPU_CH_VGF0			1
++#define DPU_CH_G0			5
++
+ /* DSIM registers */
+ #define DSIM_PKTHDR			0x0058
+ #define DSIM_PKTHDR_HDR(id, d0, d1)	(((d1) << 16) | ((d0) << 8) | (id))
+@@ -106,11 +166,21 @@
+ #define S6E3HA6_AOR_DIMMEST		0x0b70
+ #define S6E3HA6_MAX_BRIGHTNESS		(S6E3HA6_AOR_DIMMEST - S6E3HA6_AOR_BRIGHTEST)
+ 
+-/* the bootloader puts its framebuffer on window 5, fed by IDMA G0 */
++/*
++ * Window assignment:
++ *   plane 0 (PRIMARY, zpos=0): WIN0 <- IDMA_VGF0 (ch 1, port 0 / sysmmu_dpu0, AFBC + LINEAR)
++ *   plane 1 (OVERLAY, zpos=1): WIN5 <- IDMA_G0   (ch 5, port 1 / sysmmu_dpu1, LINEAR)
++ * S-Boot starts on WIN5/G0; probe hands over safely before enabling SysMMU.
++ */
++#define DECON_WIN_PRIMARY		0
++#define DECON_WIN_OVERLAY		5
+ #define DECON_WIN			5
++#define DECON_NR_PLANES			2
+ #define DECON_IRQS			3
+ #define DECON_GAMMA_SIZE		256
+ 
++#define DECON_GC_IDLE_STATUS		BIT(5)
++
+ /*
+  * Cold start. System SLEEP powers the display domains off: DECON-F, its DSC
+  * engines, the DPP/IDMA channel and the DSI host come back at their reset
+@@ -175,13 +245,18 @@ struct decon8895_context {
+ 	void __iomem *regs;
+ 	void __iomem *idma;
+ 	void __iomem *dsim;
++	void __iomem *idma_vgf0;
++	void __iomem *dpp_vgf0;
+ 	/* display SYSREG: DSI-to-D-PHY LP mux, DL mux, MIPI PHY control, TE select */
+ 	struct regmap *sysreg;
+ 	unsigned int sysreg_offset;
+ 	u32 sysreg_save[4];
+ 	struct exynos_drm_crtc *crtc;
+-	struct exynos_drm_plane plane;
+-	struct exynos_drm_plane_config plane_config;
++	struct exynos_drm_plane planes[DECON_NR_PLANES];
++	struct exynos_drm_plane_config plane_configs[DECON_NR_PLANES];
++	u32 active_wins;
++	u32 pending_wins;
++	bool use_multiplane;
+ 	struct drm_encoder encoder;
+ 	struct drm_connector connector;
+ 	int irqs[DECON_IRQS];
+@@ -238,12 +313,122 @@ static u32 decon8895_idma_format(u32 format)
+ 	}
+ }
+ 
+-static void decon8895_request_update(struct decon8895_context *ctx)
++static bool afbc;
++module_param(afbc, bool, 0444);
++MODULE_PARM_DESC(afbc, "advertise AFBC 16x16 modifier on the primary VGF0 plane");
++
++static const uint64_t decon8895_vgf_modifiers[] = {
++	DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
++				AFBC_FORMAT_MOD_SPARSE |
++				AFBC_FORMAT_MOD_YTR),
++	DRM_FORMAT_MOD_LINEAR,
++	DRM_FORMAT_MOD_INVALID,
++};
++
++static const uint64_t decon8895_linear_modifiers[] = {
++	DRM_FORMAT_MOD_LINEAR,
++	DRM_FORMAT_MOD_INVALID,
++};
++
++static bool decon8895_format_has_alpha(u32 format)
++{
++	return format == DRM_FORMAT_ARGB8888 || format == DRM_FORMAT_ABGR8888;
++}
++
++static void decon8895_init_dpp(void __iomem *dpp, void __iomem *idma, bool is_vgf)
++{
++	u32 val;
++	int s, k;
++
++	val = readl(idma + IDMA_ENABLE) | IDMA_ALL_CLOCK_GATE_EN_MASK;
++	writel(val, idma + IDMA_ENABLE);
++	if (dpp) {
++		val = readl(dpp + DPP_ENABLE) | DPP_ALL_CLOCK_GATE_EN_MASK;
++		writel(val, dpp + DPP_ENABLE);
++		writel(DPP_DG_EN_ALL, dpp + DPP_DYNAMIC_GATING_EN);
++	}
++	writel(0x44444444, idma + IDMA_IN_QOS_LUT07_00);
++	writel(0x44444444, idma + IDMA_IN_QOS_LUT15_08);
++	writel(IDMA_DG_EN_ALL, idma + IDMA_DYNAMIC_GATING_EN);
++	writel(IDMA_OUT_FRAME_ALPHA(0xff), idma + IDMA_OUT_CON);
++
++	if (is_vgf && dpp) {
++		/* 1:1 identity scaling (vendor dpp_reg.c / dpp_coef.h phase 0) */
++		writel(1 << 20, dpp + DPP_MAIN_H_RATIO);
++		writel(1 << 20, dpp + DPP_MAIN_V_RATIO);
++		for (s = 0; s < 8; s++)
++			for (k = 0; k < 2; k++)
++				writel(s == 3 ? 128 : 0, dpp + DPP_H_COEF(0, s, k));
++		for (s = 0; s < 4; s++)
++			for (k = 0; k < 2; k++)
++				writel(s == 1 ? 128 : 0, dpp + DPP_V_COEF(0, s, k));
++	}
++}
++
++static void decon8895_request_update_mask(struct decon8895_context *ctx, u32 mask)
+ {
+ 	u32 val = readl(ctx->regs + DECON_SHADOW_REG_UPDATE_REQ);
+ 
+-	writel(val | SHADOW_REG_UPDATE_REQ_WIN(DECON_WIN),
+-	       ctx->regs + DECON_SHADOW_REG_UPDATE_REQ);
++	writel(val | mask, ctx->regs + DECON_SHADOW_REG_UPDATE_REQ);
++}
++
++static void decon8895_request_update(struct decon8895_context *ctx)
++{
++	decon8895_request_update_mask(ctx, SHADOW_REG_UPDATE_REQ_WIN(DECON_WIN));
++}
++
++static void decon8895_set_win_blend(struct decon8895_context *ctx, u32 win,
++				    u16 blend_mode, u8 plane_alpha, bool has_alpha)
++{
++	bool use_plane_alpha = plane_alpha < 0xff;
++	u32 func = PD_FUNC_USER_DEFINED;
++	u32 fgd = BND_COEF_ONE, bgd = BND_COEF_ZERO;
++	u32 fga = BND_COEF_ONE, bga = BND_COEF_ZERO;
++
++	if (blend_mode == DRM_MODE_BLEND_PIXEL_NONE || (!has_alpha && !use_plane_alpha)) {
++		if (!use_plane_alpha) {
++			func = PD_FUNC_COPY;
++		} else {
++			fgd = BND_COEF_PLANE_ALPHA0;
++			bgd = BND_COEF_1_M_ALPHA_MULT;
++			fga = BND_COEF_PLANE_ALPHA0;
++			bga = BND_COEF_1_M_ALPHA_MULT;
++		}
++	} else if (blend_mode == DRM_MODE_BLEND_COVERAGE) {
++		if (!use_plane_alpha) {
++			fgd = BND_COEF_AF;
++			bgd = BND_COEF_1_M_AF;
++			fga = BND_COEF_AF;
++			bga = BND_COEF_1_M_AF;
++		} else {
++			fgd = BND_COEF_ALPHA_MULT;
++			bgd = BND_COEF_1_M_ALPHA_MULT;
++			fga = BND_COEF_ALPHA_MULT;
++			bga = BND_COEF_1_M_ALPHA_MULT;
++		}
++	} else {
++		/* DRM_MODE_BLEND_PREMULTI */
++		if (!use_plane_alpha) {
++			fgd = BND_COEF_ONE;
++			bgd = BND_COEF_1_M_AF;
++			fga = BND_COEF_ONE;
++			bga = BND_COEF_1_M_AF;
++		} else {
++			fgd = BND_COEF_PLANE_ALPHA0;
++			bgd = BND_COEF_1_M_ALPHA_MULT;
++			fga = BND_COEF_PLANE_ALPHA0;
++			bga = BND_COEF_1_M_ALPHA_MULT;
++		}
++	}
++
++	writel(WIN_ALPHA1_F(use_plane_alpha ? 0 : 0xff) |
++	       WIN_ALPHA0_F(plane_alpha) |
++	       WIN_FUNC_F(func) |
++	       WIN_ALPHA_MULT_SRC_SEL_AF,
++	       ctx->regs + WIN_CONTROL_0(win));
++	if (func == PD_FUNC_USER_DEFINED)
++		writel(WIN_COEF(fgd, bgd, fga, bga),
++		       ctx->regs + WIN_CONTROL_1(win));
+ }
+ 
+ static void decon8895_scanout(struct decon8895_context *ctx, u32 addr,
+@@ -610,6 +795,17 @@ static void decon8895_cold_start(struct decon8895_context *ctx)
+ 			writel(ctx->dsc_save[j][i], ctx->regs + 0x4000 + 0x1000 * j + 4 * i);
+ 	for (i = 0; i < ARRAY_SIZE(decon_cfg_regs); i++)
+ 		writel(ctx->decon_save[i], ctx->regs + decon_cfg_regs[i]);
++	if (ctx->use_multiplane) {
++		/*
++		 * VGF0 lost its register state in SLEEP (S-Boot only sets up G0).
++		 * cont_splash_mem is 1:1 mapped in the IOMMU domain, so DECON's
++		 * cold-start restore stays identical to the single-plane path
++		 * (never trigger DECON_SHADOW_UPDATE_GLOBAL before panel_on/start);
++		 * DRM atomic resume immediately switches from WIN5 to WIN0/VGF0.
++		 */
++		decon8895_init_dpp(ctx->dpp_vgf0, ctx->idma_vgf0, true);
++		ctx->active_wins = 0;
++	}
+ 	/*
+ 	 * DECON is restored as the bootloader left it (enabled, TE trigger armed): with the trigger
+ 	 * disarmed, DSI commands time out once the panel sends TE, and the panel init fails.
+@@ -839,6 +1035,11 @@ static void decon8895_atomic_disable(struct exynos_drm_crtc *crtc)
+ static int decon8895_atomic_check(struct exynos_drm_crtc *crtc,
+ 				  struct drm_crtc_state *state)
+ {
++	struct decon8895_context *ctx = crtc->ctx;
++	struct drm_plane *plane;
++	struct drm_plane_state *pstate;
++	int i;
++
+ 	/*
+ 	 * No gamma table is programmed. The property exists because
+ 	 * compositors expect to be able to reset the gamma, so accept only
+@@ -847,6 +1048,41 @@ static int decon8895_atomic_check(struct exynos_drm_crtc *crtc,
+ 	if (state->gamma_lut)
+ 		return -EINVAL;
+ 
++	if (!ctx->use_multiplane)
++		return 0;
++
++	for_each_new_plane_in_state(state->state, plane, pstate, i) {
++		struct exynos_drm_plane *exynos_plane;
++		struct exynos_drm_plane_state *estate;
++
++		if (pstate->crtc != &crtc->base || !pstate->fb)
++			continue;
++
++		exynos_plane = to_exynos_plane(plane);
++		estate = to_exynos_plane_state(pstate);
++
++		/* completely clipped off-screen */
++		if (!estate->crtc.w || !estate->crtc.h)
++			continue;
++
++		/* DPU hardware minimum layer size is 16x16 */
++		if (estate->crtc.w < 16 || estate->crtc.h < 16 ||
++		    estate->src.w < 16 || estate->src.h < 16)
++			return -EINVAL;
++
++		if (estate->crtc.x + estate->crtc.w > ctx->width ||
++		    estate->crtc.y + estate->crtc.h > ctx->height)
++			return -EINVAL;
++
++		if (pstate->fb->modifier != DRM_FORMAT_MOD_LINEAR) {
++			/* only VGF0 (plane 0) decodes AFBC, without source crop offset */
++			if (exynos_plane->index != 0)
++				return -EINVAL;
++			if (estate->src.x || estate->src.y)
++				return -EINVAL;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -905,12 +1141,80 @@ static void decon8895_update_plane(struct exynos_drm_crtc *crtc,
+ 	struct decon8895_context *ctx = crtc->ctx;
+ 	struct drm_framebuffer *fb = state->base.fb;
+ 	u32 stride = fb->pitches[0] / fb->format->cpp[0];
++	u32 addr = exynos_drm_fb_dma_addr(fb, 0);
++	u32 fmt = decon8895_idma_format(fb->format->format);
++
++	if (!ctx->use_multiplane) {
++		decon8895_scanout(ctx, addr,
++				  IDMA_SIZE(stride, fb->height),
++				  IDMA_SIZE(state->src.x, state->src.y),
++				  IDMA_SIZE(state->src.w, state->src.h),
++				  fmt);
++		return;
++	}
++
++	bool is_vgf = plane->index == 0;
++	u32 win = is_vgf ? DECON_WIN_PRIMARY : DECON_WIN_OVERLAY;
++	u32 ch = is_vgf ? DPU_CH_VGF0 : DPU_CH_G0;
++	void __iomem *idma = is_vgf ? ctx->idma_vgf0 : ctx->idma;
++	void __iomem *dpp = is_vgf ? ctx->dpp_vgf0 : ctx->dpp;
++	bool is_afbc = is_vgf && fb->modifier != DRM_FORMAT_MOD_LINEAR;
++	bool has_alpha = decon8895_format_has_alpha(fb->format->format);
++	u32 val;
++
++	if (!state->crtc.w || !state->crtc.h) {
++		writel(readl(ctx->regs + DECON_DATA_PATH_CONTROL_0) & ~WIN_EN_F(win),
++		       ctx->regs + DECON_DATA_PATH_CONTROL_0);
++		ctx->active_wins &= ~BIT(win);
++		ctx->pending_wins |= SHADOW_REG_UPDATE_REQ_WIN(win);
++		return;
++	}
++
++	val = readl(idma + IDMA_IN_CON) & ~(IDMA_IMG_FORMAT_MASK | IDMA_AFBC_EN);
++	val |= IDMA_IMG_FORMAT(fmt);
++	if (is_afbc)
++		val |= IDMA_AFBC_EN;
++	writel(val, idma + IDMA_IN_CON);
++
++	writel(IDMA_SIZE(stride, fb->height), idma + IDMA_SRC_SIZE);
++	writel(IDMA_SIZE(state->src.x, state->src.y), idma + IDMA_SRC_OFFSET);
++	writel(IDMA_SIZE(state->src.w, state->src.h), idma + IDMA_IMG_SIZE);
++	writel(addr, idma + IDMA_IN_BASE_ADDR_Y);
++	/* For AFBC stream, BASE_ADDR_C must equal BASE_ADDR_Y (vendor dpp_reg.c) */
++	writel(is_afbc ? addr : 0, idma + IDMA_IN_BASE_ADDR_C);
++
++	if (dpp) {
++		writel(IDMA_SIZE(state->src.w, state->src.h), dpp + DPP_IMG_SIZE);
++		if (is_vgf) {
++			val = readl(dpp + DPP_IN_CON) &
++			      ~(DPP_IMG_FORMAT_MASK | DPP_ALPHA_SEL);
++			if (has_alpha)
++				val |= DPP_ALPHA_SEL;
++			writel(val, dpp + DPP_IN_CON);
++			writel(IDMA_SIZE(state->crtc.w, state->crtc.h),
++			       dpp + DPP_SCALED_IMG_SIZE);
++		}
++	}
+ 
+-	decon8895_scanout(ctx, exynos_drm_fb_dma_addr(fb, 0),
+-			  IDMA_SIZE(stride, fb->height),
+-			  IDMA_SIZE(state->src.x, state->src.y),
+-			  IDMA_SIZE(state->src.w, state->src.h),
+-			  decon8895_idma_format(fb->format->format));
++	decon8895_set_win_blend(ctx, win,
++				state->base.pixel_blend_mode,
++				state->base.alpha >> 8,
++				has_alpha);
++	writel(WIN_POS(state->crtc.x, state->crtc.y),
++	       ctx->regs + WIN_START_POSITION(win));
++	writel(WIN_POS(state->crtc.x + state->crtc.w - 1,
++		       state->crtc.y + state->crtc.h - 1),
++	       ctx->regs + WIN_END_POSITION(win));
++	writel(0, ctx->regs + WIN_START_TIME_CONTROL(win));
++	writel(state->crtc.w * state->crtc.h, ctx->regs + WIN_PIXEL_COUNT(win));
++
++	val = readl(ctx->regs + DECON_DATA_PATH_CONTROL_1) & ~WIN_CHMAP_MASK(win);
++	writel(val | WIN_CHMAP_F(win, ch), ctx->regs + DECON_DATA_PATH_CONTROL_1);
++	writel(readl(ctx->regs + DECON_DATA_PATH_CONTROL_0) | WIN_EN_F(win),
++	       ctx->regs + DECON_DATA_PATH_CONTROL_0);
++
++	ctx->active_wins |= BIT(win);
++	ctx->pending_wins |= SHADOW_REG_UPDATE_REQ_WIN(win);
+ }
+ 
+ static void decon8895_disable_plane(struct exynos_drm_crtc *crtc,
+@@ -918,6 +1222,16 @@ static void decon8895_disable_plane(struct exynos_drm_crtc *crtc,
+ {
+ 	struct decon8895_context *ctx = crtc->ctx;
+ 
++	if (ctx->use_multiplane) {
++		u32 win = plane->index == 0 ? DECON_WIN_PRIMARY : DECON_WIN_OVERLAY;
++
++		writel(readl(ctx->regs + DECON_DATA_PATH_CONTROL_0) & ~WIN_EN_F(win),
++		       ctx->regs + DECON_DATA_PATH_CONTROL_0);
++		ctx->active_wins &= ~BIT(win);
++		ctx->pending_wins |= SHADOW_REG_UPDATE_REQ_WIN(win);
++		return;
++	}
++
+ 	/* or the bootloader's logo comes back between two DRM clients */
+ 	if (ctx->boot_fb_virt) {
+ 		memset(ctx->boot_fb_virt, 0, ctx->boot_fb_size);
+@@ -934,7 +1248,25 @@ static void decon8895_atomic_flush(struct exynos_drm_crtc *crtc)
+ {
+ 	struct decon8895_context *ctx = crtc->ctx;
+ 
+-	decon8895_request_update(ctx);
++	if (ctx->use_multiplane) {
++		u32 nplanes = max_t(u32, hweight32(ctx->active_wins), 1);
++		u32 dp0 = readl(ctx->regs + DECON_DATA_PATH_CONTROL_0) & ~WIN_EN_ALL_MASK;
++
++		if (ctx->active_wins & BIT(DECON_WIN_PRIMARY))
++			dp0 |= WIN_EN_F(DECON_WIN_PRIMARY);
++		if (ctx->active_wins & BIT(DECON_WIN_OVERLAY))
++			dp0 |= WIN_EN_F(DECON_WIN_OVERLAY);
++		writel(dp0, ctx->regs + DECON_DATA_PATH_CONTROL_0);
++
++		icc_set_bw(ctx->icc, 0, DECON_PEAK_BW * nplanes);
++		decon8895_request_update_mask(ctx, DECON_SHADOW_UPDATE_GLOBAL |
++					      SHADOW_REG_UPDATE_REQ_WIN(DECON_WIN_PRIMARY) |
++					      SHADOW_REG_UPDATE_REQ_WIN(DECON_WIN_OVERLAY) |
++					      ctx->pending_wins);
++		ctx->pending_wins = 0;
++	} else {
++		decon8895_request_update(ctx);
++	}
+ 	/*
+ 	 * Make sure a frame goes out even for a commit without an event:
+ 	 * a vblank reference unmasks the TE trigger until vblanks go idle.
+@@ -965,15 +1297,25 @@ static irqreturn_t decon8895_irq_handler(int irq, void *data)
+ 	writel(pend, ctx->regs + DECON_INTERRUPT_PENDING);
+ 	writel(ext, ctx->regs + DECON_EXTRA_INTERRUPT_PENDING);
+ 
++	if (pend & DPU_UNDER_FLOW_INT_PEND)
++		dev_warn_ratelimited(ctx->dev, "DECON FIFO underflow (active_wins=%#x)\n",
++				     ctx->active_wins);
++
+ 	/*
+ 	 * Shadow registers are latched at frame start. Count a vblank only
+ 	 * once a pending update has been taken, so that flip events are not
+ 	 * signalled before the new buffer is being scanned out.
+ 	 */
+-	if ((pend & DPU_FRAME_START_INT_PEND) && ctx->crtc &&
+-	    !(readl(ctx->regs + DECON_SHADOW_REG_UPDATE_REQ) &
+-	      SHADOW_REG_UPDATE_REQ_WIN(DECON_WIN)))
+-		drm_crtc_handle_vblank(&ctx->crtc->base);
++	if ((pend & DPU_FRAME_START_INT_PEND) && ctx->crtc) {
++		u32 mask = ctx->use_multiplane ?
++			(DECON_SHADOW_UPDATE_GLOBAL |
++			 SHADOW_REG_UPDATE_REQ_WIN(DECON_WIN_PRIMARY) |
++			 SHADOW_REG_UPDATE_REQ_WIN(DECON_WIN_OVERLAY)) :
++			SHADOW_REG_UPDATE_REQ_WIN(DECON_WIN);
++
++		if (!(readl(ctx->regs + DECON_SHADOW_REG_UPDATE_REQ) & mask))
++			drm_crtc_handle_vblank(&ctx->crtc->base);
++	}
+ 
+ 	return pend || ext ? IRQ_HANDLED : IRQ_NONE;
+ }
+@@ -1018,15 +1360,36 @@ static int decon8895_bind(struct device *dev, struct device *master, void *data)
+ 
+ 	ctx->drm = drm;
+ 
+-	ctx->plane_config.zpos = 0;
+-	ctx->plane_config.type = DRM_PLANE_TYPE_PRIMARY;
+-	ctx->plane_config.pixel_formats = decon8895_formats;
+-	ctx->plane_config.num_pixel_formats = ARRAY_SIZE(decon8895_formats);
+-	ret = exynos_plane_init(drm, &ctx->plane, 0, &ctx->plane_config);
++	ctx->plane_configs[0].zpos = 0;
++	ctx->plane_configs[0].type = DRM_PLANE_TYPE_PRIMARY;
++	ctx->plane_configs[0].pixel_formats = decon8895_formats;
++	ctx->plane_configs[0].num_pixel_formats = ARRAY_SIZE(decon8895_formats);
++	if (ctx->use_multiplane) {
++		ctx->plane_configs[0].format_modifiers = afbc ?
++			decon8895_vgf_modifiers : decon8895_linear_modifiers;
++		ctx->plane_configs[0].capabilities =
++			EXYNOS_DRM_PLANE_CAP_PIX_BLEND |
++			EXYNOS_DRM_PLANE_CAP_WIN_BLEND;
++	}
++	ret = exynos_plane_init(drm, &ctx->planes[0], 0, &ctx->plane_configs[0]);
+ 	if (ret)
+ 		return ret;
+ 
+-	ctx->crtc = exynos_drm_crtc_create(drm, &ctx->plane.base,
++	if (ctx->use_multiplane) {
++		ctx->plane_configs[1].zpos = 1;
++		ctx->plane_configs[1].type = DRM_PLANE_TYPE_OVERLAY;
++		ctx->plane_configs[1].pixel_formats = decon8895_formats;
++		ctx->plane_configs[1].num_pixel_formats = ARRAY_SIZE(decon8895_formats);
++		ctx->plane_configs[1].format_modifiers = decon8895_linear_modifiers;
++		ctx->plane_configs[1].capabilities =
++			EXYNOS_DRM_PLANE_CAP_PIX_BLEND |
++			EXYNOS_DRM_PLANE_CAP_WIN_BLEND;
++		ret = exynos_plane_init(drm, &ctx->planes[1], 1, &ctx->plane_configs[1]);
++		if (ret)
++			return ret;
++	}
++
++	ctx->crtc = exynos_drm_crtc_create(drm, &ctx->planes[0].base,
+ 					   EXYNOS_DISPLAY_TYPE_LCD,
+ 					   &decon8895_crtc_ops, ctx);
+ 	if (IS_ERR(ctx->crtc))
+@@ -1066,8 +1429,14 @@ static void decon8895_unbind(struct device *dev, struct device *master,
+ 			     void *data)
+ {
+ 	struct decon8895_context *ctx = dev_get_drvdata(dev);
+-
+-	decon8895_disable_plane(ctx->crtc, &ctx->plane);
++	int i, n = ctx->use_multiplane ? DECON_NR_PLANES : 1;
++
++	for (i = 0; i < n; i++)
++		decon8895_disable_plane(ctx->crtc, &ctx->planes[i]);
++	if (ctx->use_multiplane)
++		decon8895_request_update_mask(ctx, DECON_SHADOW_UPDATE_GLOBAL |
++					      SHADOW_REG_UPDATE_REQ_WIN(DECON_WIN_PRIMARY) |
++					      SHADOW_REG_UPDATE_REQ_WIN(DECON_WIN_OVERLAY));
+ 	exynos_drm_unregister_dma(ctx->drm, dev, &ctx->dma_priv);
+ }
+ 
+@@ -1076,6 +1445,11 @@ static const struct component_ops decon8895_component_ops = {
+ 	.unbind = decon8895_unbind,
+ };
+ 
++static void decon8895_rpm_put(void *data)
++{
++	pm_runtime_put_sync(data);
++}
++
+ static int decon8895_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1086,6 +1460,7 @@ static int decon8895_probe(struct platform_device *pdev)
+ 		.scale = BACKLIGHT_SCALE_LINEAR,
+ 	};
+ 	struct decon8895_context *ctx;
++	struct resource *res;
+ 	u32 bg, src;
+ 	int i, ret;
+ 
+@@ -1096,13 +1471,18 @@ static int decon8895_probe(struct platform_device *pdev)
+ 	ctx->dev = dev;
+ 
+ 	/*
+-	 * Imported buffers are mapped without bouncing, those the IDMA can't
+-	 * reach are refused when a framebuffer is created; scanout buffers
+-	 * are allocated below 4 GiB.
++	 * With DPU SysMMUs active, use a 32-bit IOVA space (matching the
++	 * 32-bit IDMA base registers and exynos-iommu); without SysMMU,
++	 * imported buffers are mapped without bouncing and high buffers are
++	 * refused at FB creation.
+ 	 */
+-	ret = dma_set_mask(dev, DMA_BIT_MASK(64));
+-	if (!ret)
+-		ret = dma_set_coherent_mask(dev, DMA_BIT_MASK(32));
++	if (device_iommu_mapped(dev)) {
++		ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	} else {
++		ret = dma_set_mask(dev, DMA_BIT_MASK(64));
++		if (!ret)
++			ret = dma_set_coherent_mask(dev, DMA_BIT_MASK(32));
++	}
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1127,8 +1507,30 @@ static int decon8895_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, -ENODEV,
+ 				     "display not set up by the bootloader\n");
+ 
+-	/* DPP G0, the channel behind the bootloader's window (not in the DT node) */
+-	ctx->dpp = devm_ioremap(dev, 0x12851000, 0x1000);
++	/* DPP G0, plus optional VGF0 for multiplane/AFBC direct scanout */
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dpp_g0");
++	if (res)
++		ctx->dpp = devm_ioremap_resource(dev, res);
++	else
++		ctx->dpp = devm_ioremap(dev, 0x12851000, 0x1000);
++	if (IS_ERR(ctx->dpp))
++		return PTR_ERR(ctx->dpp);
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "idma_vgf0");
++	if (res) {
++		ctx->idma_vgf0 = devm_ioremap_resource(dev, res);
++		if (IS_ERR(ctx->idma_vgf0))
++			return PTR_ERR(ctx->idma_vgf0);
++	}
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dpp_vgf0");
++	if (res) {
++		ctx->dpp_vgf0 = devm_ioremap_resource(dev, res);
++		if (IS_ERR(ctx->dpp_vgf0))
++			return PTR_ERR(ctx->dpp_vgf0);
++	}
++	if (ctx->idma_vgf0 && ctx->dpp_vgf0 && device_iommu_mapped(dev))
++		ctx->use_multiplane = true;
++
+ 	decon8895_save_boot_state(ctx);
+ 	/*
+ 	 * System SLEEP resets the display SYSREG: the LP mux (DSI link to the D-PHY, as the
+@@ -1161,6 +1563,28 @@ static int decon8895_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	if (ctx->use_multiplane) {
++		/*
++		 * cont_splash_mem is 1:1 identity-mapped in our IOMMU domain via
++		 * iommu-addresses, so S-Boot's WIN5/G0 scanout continues seamlessly
++		 * across SysMMU enable until DRM's first atomic flush switches to
++		 * WIN0/VGF0. Initialise VGF0 (currently unused) and hold runtime PM.
++		 */
++		decon8895_init_dpp(ctx->dpp_vgf0, ctx->idma_vgf0, true);
++
++		ret = devm_pm_runtime_enable(dev);
++		if (ret)
++			return ret;
++		ret = pm_runtime_resume_and_get(dev);
++		if (ret)
++			return ret;
++		ret = devm_add_action_or_reset(dev, decon8895_rpm_put, dev);
++		if (ret)
++			return ret;
++		dev_info(dev, "multiplane direct scanout enabled (VGF0 primary%s + G0 overlay, SysMMU active)\n",
++			 afbc ? " AFBC" : "");
++	}
++
+ 	/* only to clear it: the display works without */
+ 	ctx->boot_fb_size = (size_t)src * 4 * ctx->height;
+ 	ctx->boot_fb_virt = devm_memremap(dev, ctx->boot_fb, ctx->boot_fb_size,
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_drv.h b/drivers/gpu/drm/exynos/exynos_drm_drv.h
+index b1a4bc669..0e71dfe04 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_drv.h
++++ b/drivers/gpu/drm/exynos/exynos_drm_drv.h
+@@ -111,6 +111,7 @@ struct exynos_drm_plane_config {
+ 	enum drm_plane_type type;
+ 	const uint32_t *pixel_formats;
+ 	unsigned int num_pixel_formats;
++	const uint64_t *format_modifiers;
+ 	unsigned int capabilities;
+ };
+ 
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_fb.c b/drivers/gpu/drm/exynos/exynos_drm_fb.c
+index e233c653d..bba5c1e8c 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_fb.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_fb.c
+@@ -129,7 +129,9 @@ exynos_user_fb_create(struct drm_device *dev, struct drm_file *file_priv,
+ 			goto err;
+ 		}
+ 
+-		if (size > exynos_gem[i]->base.size) {
++		if ((!(mode_cmd->flags & DRM_MODE_FB_MODIFIERS) ||
++		     mode_cmd->modifier[i] == DRM_FORMAT_MOD_LINEAR) &&
++		    size > exynos_gem[i]->base.size) {
+ 			i++;
+ 			ret = -EINVAL;
+ 			goto err;
+diff --git a/drivers/gpu/drm/exynos/exynos_drm_plane.c b/drivers/gpu/drm/exynos/exynos_drm_plane.c
+index 5c04ef87e..c0ff39ff6 100644
+--- a/drivers/gpu/drm/exynos/exynos_drm_plane.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_plane.c
+@@ -165,6 +165,34 @@ static void exynos_drm_plane_destroy_state(struct drm_plane *plane,
+ 	kfree(old_exynos_state);
+ }
+ 
++static bool exynos_drm_plane_format_mod_supported(struct drm_plane *plane,
++						  uint32_t format,
++						  uint64_t modifier)
++{
++	struct exynos_drm_plane *exynos_plane = to_exynos_plane(plane);
++	const uint64_t *mods = exynos_plane->config->format_modifiers;
++
++	if (!mods)
++		return modifier == DRM_FORMAT_MOD_LINEAR ||
++		       (modifier == DRM_FORMAT_MOD_SAMSUNG_64_32_TILE &&
++			(exynos_plane->config->capabilities & EXYNOS_DRM_PLANE_CAP_TILE));
++
++	while (*mods != DRM_FORMAT_MOD_INVALID) {
++		if (*mods == modifier) {
++			/* AFBC YTR is only valid for BGR (red-first) formats */
++			if (fourcc_mod_is_vendor(modifier, ARM) &&
++			    (modifier & AFBC_FORMAT_MOD_YTR) &&
++			    format != DRM_FORMAT_ABGR8888 &&
++			    format != DRM_FORMAT_XBGR8888)
++				return false;
++			return true;
++		}
++		mods++;
++	}
++
++	return false;
++}
++
+ static struct drm_plane_funcs exynos_plane_funcs = {
+ 	.update_plane	= drm_atomic_helper_update_plane,
+ 	.disable_plane	= drm_atomic_helper_disable_plane,
+@@ -172,6 +200,7 @@ static struct drm_plane_funcs exynos_plane_funcs = {
+ 	.reset		= exynos_drm_plane_reset,
+ 	.atomic_duplicate_state = exynos_drm_plane_duplicate_state,
+ 	.atomic_destroy_state = exynos_drm_plane_destroy_state,
++	.format_mod_supported = exynos_drm_plane_format_mod_supported,
+ };
+ 
+ static int
+@@ -181,6 +210,19 @@ exynos_drm_plane_check_format(const struct exynos_drm_plane_config *config,
+ 	struct drm_framebuffer *fb = state->base.fb;
+ 	struct drm_device *dev = fb->dev;
+ 
++	if (config->format_modifiers) {
++		const uint64_t *mods = config->format_modifiers;
++
++		while (*mods != DRM_FORMAT_MOD_INVALID) {
++			if (*mods == fb->modifier)
++				return 0;
++			mods++;
++		}
++		DRM_DEV_DEBUG_KMS(dev->dev, "unsupported pixel format modifier %#llx\n",
++				  fb->modifier);
++		return -ENOTSUPP;
++	}
++
+ 	switch (fb->modifier) {
+ 	case DRM_FORMAT_MOD_SAMSUNG_64_32_TILE:
+ 		if (!(config->capabilities & EXYNOS_DRM_PLANE_CAP_TILE))
+@@ -307,12 +349,16 @@ int exynos_plane_init(struct drm_device *dev,
+ 				       BIT(DRM_MODE_BLEND_COVERAGE);
+ 	struct drm_plane *plane = &exynos_plane->base;
+ 
++	exynos_plane->index = index;
++	exynos_plane->config = config;
++
+ 	err = drm_universal_plane_init(dev, &exynos_plane->base,
+ 				       1 << dev->mode_config.num_crtc,
+ 				       &exynos_plane_funcs,
+ 				       config->pixel_formats,
+ 				       config->num_pixel_formats,
+-				       NULL, config->type, NULL);
++				       config->format_modifiers, config->type,
++				       NULL);
+ 	if (err) {
+ 		DRM_DEV_ERROR(dev->dev, "failed to initialize plane\n");
+ 		return err;
+@@ -320,9 +366,6 @@ int exynos_plane_init(struct drm_device *dev,
+ 
+ 	drm_plane_helper_add(&exynos_plane->base, &plane_helper_funcs);
+ 
+-	exynos_plane->index = index;
+-	exynos_plane->config = config;
+-
+ 	exynos_plane_attach_zpos_property(&exynos_plane->base, config->zpos,
+ 			   !(config->capabilities & EXYNOS_DRM_PLANE_CAP_ZPOS));
+ 
