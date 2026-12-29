@@ -1,0 +1,98 @@
+From 444204dff6fc69190bb584abb972794a3d81141d Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Sun, 20 Dec 2026 21:04:27 +0000
+Subject: [PATCH 193/196] drm/exynos: exynos8895-decon: send no frames while
+ the screen doesn't change
+
+The S6E3HA6 is a command mode panel with its own frame memory, but DECON
+sent it a full frame on every TE pulse, 60 times a second, whether anything
+changed or not: DSI transfers and memory reads for a still screen.
+
+Mask the TE trigger while vblank interrupts are off (DRM turns them off a few
+seconds after the last commit or vblank wait), and unmask it when they are
+turned on again; a commit takes a vblank reference, so its frame goes out on
+the next TE. Masking keeps the trigger armed, so DSI commands (brightness)
+still work. Module parameter idle_mask turns it off.
+
+Measured on the Galaxy S8 with the trigger masked by hand on a still home
+screen: about 50 mA less from the battery (289 -> 239, 293 -> 238 mA).
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/gpu/drm/exynos/exynos8895_drm_decon.c | 37 +++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+index 8a91c8d3a..14239dba7 100644
+--- a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+@@ -91,6 +91,10 @@
+ #define S6E3HA6_AOR_DIMMEST		0x0b70
+ #define S6E3HA6_MAX_BRIGHTNESS		(S6E3HA6_AOR_DIMMEST - S6E3HA6_AOR_BRIGHTEST)
+ 
++/* DECON trigger (vendor regs-decon.h) */
++#define DECON_HW_SW_TRIG_CONTROL	0x0070
++#define DECON_HW_TRIG_MASK		BIT(4)
++
+ /* the bootloader puts its framebuffer on window 5, fed by IDMA G0 */
+ #define DECON_WIN			5
+ #define DECON_IRQS			3
+@@ -367,11 +371,36 @@ static int decon8895_atomic_check(struct exynos_drm_crtc *crtc,
+ 	return 0;
+ }
+ 
++/*
++ * The S6E3HA6 is a command mode panel with its own frame memory: it keeps
++ * showing the last frame without DECON sending it again. Mask the TE trigger
++ * while nobody wants vblanks (DRM turns them off a few seconds after the last
++ * commit or vblank wait), so a still screen costs no frames, DSI transfers or
++ * memory reads; a commit takes a vblank reference for its event, which
++ * unmasks the trigger before the next TE. Masking keeps the trigger armed:
++ * DSI commands still work.
++ */
++static void decon8895_te_mask(struct decon8895_context *ctx, bool mask)
++{
++	u32 val = readl(ctx->regs + DECON_HW_SW_TRIG_CONTROL);
++
++	if (mask)
++		val |= DECON_HW_TRIG_MASK;
++	else
++		val &= ~DECON_HW_TRIG_MASK;
++	writel(val, ctx->regs + DECON_HW_SW_TRIG_CONTROL);
++}
++
++static bool idle_mask = true;
++module_param(idle_mask, bool, 0644);
++MODULE_PARM_DESC(idle_mask, "stop sending frames to the panel while nothing changes");
++
+ static int decon8895_enable_vblank(struct exynos_drm_crtc *crtc)
+ {
+ 	struct decon8895_context *ctx = crtc->ctx;
+ 	int i;
+ 
++	decon8895_te_mask(ctx, false);
+ 	for (i = 0; i < DECON_IRQS; i++)
+ 		enable_irq(ctx->irqs[i]);
+ 
+@@ -385,6 +414,8 @@ static void decon8895_disable_vblank(struct exynos_drm_crtc *crtc)
+ 
+ 	for (i = 0; i < DECON_IRQS; i++)
+ 		disable_irq_nosync(ctx->irqs[i]);
++	if (READ_ONCE(idle_mask))
++		decon8895_te_mask(ctx, true);
+ }
+ 
+ static void decon8895_update_plane(struct exynos_drm_crtc *crtc,
+@@ -419,6 +450,12 @@ static void decon8895_atomic_flush(struct exynos_drm_crtc *crtc)
+ 	struct decon8895_context *ctx = crtc->ctx;
+ 
+ 	decon8895_request_update(ctx);
++	/*
++	 * Make sure a frame goes out even for a commit without an event:
++	 * a vblank reference unmasks the TE trigger until vblanks go idle.
++	 */
++	if (!drm_crtc_vblank_get(&crtc->base))
++		drm_crtc_vblank_put(&crtc->base);
+ 	exynos_crtc_handle_event(crtc);
+ }
+ 

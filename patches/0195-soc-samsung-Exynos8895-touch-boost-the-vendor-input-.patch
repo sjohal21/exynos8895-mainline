@@ -1,0 +1,285 @@
+From c0a5584dd7099610f4a0f48481535942ab6d4261 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Fri, 25 Dec 2026 20:48:51 +0000
+Subject: [PATCH 195/196] soc: samsung: Exynos8895 touch boost (the vendor
+ input booster's CPU clocks)
+
+The scheduler raises the CPU clocks only after the load has been there for
+some milliseconds, so the first frames of a scroll come late. The vendor's
+kernel avoids that with its input booster.
+
+Keep the CPU clocks at the vendor's minimum while a finger is on the screen
+and for half a second after: 832 MHz for the Cortex-A53 cores, 858 MHz for the
+big ones, 1066 MHz in the first 130 ms.
+
+Tested on a Galaxy S8; the values are the vendor's for that phone.
+
+Assisted-by: Claude Opus 5.6 (Anthropic)
+---
+ drivers/soc/samsung/Kconfig                  |   8 +
+ drivers/soc/samsung/Makefile                 |   1 +
+ drivers/soc/samsung/exynos8895-touch-boost.c | 227 +++++++++++++++++++
+ 3 files changed, 236 insertions(+)
+ create mode 100644 drivers/soc/samsung/exynos8895-touch-boost.c
+
+diff --git a/drivers/soc/samsung/Kconfig b/drivers/soc/samsung/Kconfig
+index 117575ec9..ff413e41c 100644
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -48,6 +48,14 @@ config EXYNOS8895_CPUPM
+ 	  off. It can be turned off at runtime with the "enable" module
+ 	  parameter.
+ 
++config EXYNOS8895_TOUCH_BOOST
++	bool "Exynos8895 touch boost"
++	depends on ARCH_EXYNOS && CPU_FREQ && INPUT=y
++	help
++	  Keeps the CPU clocks at the vendor's minimum while a finger is on
++	  the screen and for half a second after, so that the first frames of
++	  a scroll are not late.
++
+ config EXYNOS_PMU
+ 	bool "Exynos PMU controller driver" if COMPILE_TEST
+ 	depends on ARCH_EXYNOS || ((ARM || ARM64) && COMPILE_TEST)
+diff --git a/drivers/soc/samsung/Makefile b/drivers/soc/samsung/Makefile
+index 191c27082..d1761e5a6 100644
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -15,3 +15,4 @@ obj-$(CONFIG_EXYNOS_REGULATOR_COUPLER) += exynos-regulator-coupler.o
+ 
+ obj-$(CONFIG_SAMSUNG_PM_CHECK)	+= s3c-pm-check.o
+ obj-$(CONFIG_EXYNOS8895_CPUPM)	+= exynos8895-cpupm.o
++obj-$(CONFIG_EXYNOS8895_TOUCH_BOOST) += exynos8895-touch-boost.o
+diff --git a/drivers/soc/samsung/exynos8895-touch-boost.c b/drivers/soc/samsung/exynos8895-touch-boost.c
+new file mode 100644
+index 000000000..66571020c
+--- /dev/null
++++ b/drivers/soc/samsung/exynos8895-touch-boost.c
+@@ -0,0 +1,227 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Exynos8895 touch boost: a minimum CPU clock while a finger is on the screen
++ *
++ * The scheduler raises the clock only after the load has been there for some
++ * milliseconds, so the first frames of a scroll come late. The vendor's kernel
++ * avoids that with its input booster; the values here are the vendor's.
++ */
++
++#include <linux/cpufreq.h>
++#include <linux/input.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/pm_qos.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++
++#define HEAD_MS		130	/* after the finger comes down */
++#define TAIL_MS		500	/* after the last finger has left */
++
++enum boost_level { BOOST_OFF, BOOST_HOLD, BOOST_HEAD, BOOST_LEVELS };
++
++struct boost_cluster {
++	unsigned int cpu;
++	s32 khz[BOOST_LEVELS];
++	struct cpufreq_policy *policy;
++	struct freq_qos_request req;
++};
++
++static struct boost_cluster clusters[] = {
++	{ .cpu = 0, .khz = { 0, 832000, 832000 } },	/* Cortex-A53 */
++	{ .cpu = 4, .khz = { 0, 858000, 1066000 } },	/* Exynos M2 */
++};
++
++static DEFINE_MUTEX(cluster_lock);	/* policies and requests */
++static DEFINE_SPINLOCK(touch_lock);	/* the three below */
++static bool touching;
++static unsigned long head_end, tail_end;
++
++static bool enable = true;
++module_param(enable, bool, 0644);
++MODULE_PARM_DESC(enable, "Raise the minimum CPU clock while the screen is touched");
++
++static void boost_work_fn(struct work_struct *work)
++{
++	struct delayed_work *dwork = to_delayed_work(work);
++	enum boost_level level = BOOST_OFF;
++	unsigned long now = jiffies, next = 0;
++	unsigned int i;
++
++	spin_lock_irq(&touch_lock);
++	if (time_before(now, head_end)) {
++		level = BOOST_HEAD;
++		next = head_end;
++	} else if (touching) {
++		level = BOOST_HOLD;
++	} else if (time_before(now, tail_end)) {
++		level = BOOST_HOLD;
++		next = tail_end;
++	}
++	/* An event from here on queues the work again */
++	if (level != BOOST_OFF && next)
++		queue_delayed_work(system_highpri_wq, dwork, next - now);
++	spin_unlock_irq(&touch_lock);
++
++	guard(mutex)(&cluster_lock);
++	for (i = 0; i < ARRAY_SIZE(clusters); i++)
++		if (clusters[i].policy)
++			freq_qos_update_request(&clusters[i].req,
++						clusters[i].khz[level]);
++}
++static DECLARE_DELAYED_WORK(boost_work, boost_work_fn);
++
++static void boost_event(struct input_handle *handle, unsigned int type,
++			unsigned int code, int value)
++{
++	unsigned long flags;
++
++	if (type != EV_KEY || code != BTN_TOUCH || value > 1)
++		return;
++
++	spin_lock_irqsave(&touch_lock, flags);
++	if (value && READ_ONCE(enable)) {
++		touching = true;
++		head_end = jiffies + msecs_to_jiffies(HEAD_MS);
++	} else if (!value && touching) {
++		touching = false;
++		tail_end = jiffies + msecs_to_jiffies(TAIL_MS);
++	} else {
++		goto unlock;
++	}
++	mod_delayed_work(system_highpri_wq, &boost_work, 0);
++unlock:
++	spin_unlock_irqrestore(&touch_lock, flags);
++}
++
++static int boost_connect(struct input_handler *handler, struct input_dev *dev,
++			 const struct input_device_id *id)
++{
++	struct input_handle *handle;
++	int ret;
++
++	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
++	if (!handle)
++		return -ENOMEM;
++
++	handle->dev = dev;
++	handle->handler = handler;
++	handle->name = "exynos8895-touch-boost";
++
++	ret = input_register_handle(handle);
++	if (ret)
++		goto err_free;
++
++	ret = input_open_device(handle);
++	if (ret)
++		goto err_unregister;
++
++	return 0;
++
++err_unregister:
++	input_unregister_handle(handle);
++err_free:
++	kfree(handle);
++	return ret;
++}
++
++static void boost_disconnect(struct input_handle *handle)
++{
++	input_close_device(handle);
++	input_unregister_handle(handle);
++	kfree(handle);
++
++	/* A screen that goes away with a finger on it sends no release */
++	spin_lock_irq(&touch_lock);
++	touching = false;
++	mod_delayed_work(system_highpri_wq, &boost_work, 0);
++	spin_unlock_irq(&touch_lock);
++}
++
++static const struct input_device_id boost_ids[] = {
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_KEYBIT |
++			 INPUT_DEVICE_ID_MATCH_ABSBIT,
++		.keybit = { [BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH) },
++		.absbit = { [BIT_WORD(ABS_MT_POSITION_X)] =
++			    BIT_MASK(ABS_MT_POSITION_X) },
++	},
++	{ }
++};
++
++static struct input_handler boost_handler = {
++	.event		= boost_event,
++	.connect	= boost_connect,
++	.disconnect	= boost_disconnect,
++	.name		= "exynos8895-touch-boost",
++	.id_table	= boost_ids,
++};
++
++static int boost_policy_notify(struct notifier_block *nb, unsigned long event,
++			       void *data)
++{
++	struct cpufreq_policy *policy = data;
++	struct boost_cluster *c;
++	unsigned int i;
++
++	guard(mutex)(&cluster_lock);
++	for (i = 0; i < ARRAY_SIZE(clusters); i++) {
++		c = &clusters[i];
++		if (event == CPUFREQ_CREATE_POLICY && !c->policy &&
++		    cpumask_test_cpu(c->cpu, policy->related_cpus)) {
++			if (freq_qos_add_request(&policy->constraints, &c->req,
++						 FREQ_QOS_MIN, 0) >= 0)
++				c->policy = policy;
++		} else if (event == CPUFREQ_REMOVE_POLICY &&
++			   c->policy == policy) {
++			freq_qos_remove_request(&c->req);
++			c->policy = NULL;
++		}
++	}
++
++	return NOTIFY_OK;
++}
++
++static struct notifier_block boost_policy_nb = {
++	.notifier_call = boost_policy_notify,
++};
++
++static int __init boost_init(void)
++{
++	struct cpufreq_policy *policy;
++	unsigned int i;
++	int ret;
++
++	if (!of_machine_is_compatible("samsung,exynos8895"))
++		return -ENODEV;
++
++	head_end = jiffies;
++	tail_end = jiffies;
++
++	ret = cpufreq_register_notifier(&boost_policy_nb,
++					CPUFREQ_POLICY_NOTIFIER);
++	if (ret)
++		return ret;
++
++	/* Policies that were there before the notifier */
++	for (i = 0; i < ARRAY_SIZE(clusters); i++) {
++		policy = cpufreq_cpu_get(clusters[i].cpu);
++		if (!policy)
++			continue;
++		boost_policy_notify(&boost_policy_nb, CPUFREQ_CREATE_POLICY,
++				    policy);
++		cpufreq_cpu_put(policy);
++	}
++
++	ret = input_register_handler(&boost_handler);
++	if (ret)
++		cpufreq_unregister_notifier(&boost_policy_nb,
++					    CPUFREQ_POLICY_NOTIFIER);
++	return ret;
++}
++late_initcall(boost_init);
++
++MODULE_DESCRIPTION("Exynos8895 touch boost");
++MODULE_LICENSE("GPL");

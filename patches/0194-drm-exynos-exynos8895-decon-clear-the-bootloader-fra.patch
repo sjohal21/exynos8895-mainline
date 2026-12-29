@@ -1,0 +1,59 @@
+From dabfe8bc4c2851f71d3ddc668132ab454327f72a Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 21 Dec 2026 13:57:16 +0000
+Subject: [PATCH 194/196] drm/exynos: exynos8895-decon: clear the bootloader
+ framebuffer before reuse
+
+With no plane the driver scans out the bootloader's framebuffer, so its logo
+came back for a moment whenever one DRM client had gone and the next had not
+drawn yet, as between a boot splash and the compositor. Clear it the first
+time the plane is disabled. Until then the logo stays, as wanted.
+
+Assisted-by: Claude Opus 5.5 (Anthropic)
+---
+ drivers/gpu/drm/exynos/exynos8895_drm_decon.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+index 14239dba7..23d431c28 100644
+--- a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+@@ -129,6 +129,8 @@ struct decon8895_context {
+ 	bool panel_set_up;
+ 	/* bootloader framebuffer, scanned out while the CRTC is off */
+ 	u32 boot_fb;
++	void *boot_fb_virt;		/* until it has been cleared */
++	size_t boot_fb_size;
+ 	u32 boot_src_size;
+ 	u32 width;
+ 	u32 height;
+@@ -439,6 +441,12 @@ static void decon8895_disable_plane(struct exynos_drm_crtc *crtc,
+ {
+ 	struct decon8895_context *ctx = crtc->ctx;
+ 
++	/* or the bootloader's logo comes back between two DRM clients */
++	if (ctx->boot_fb_virt) {
++		memset(ctx->boot_fb_virt, 0, ctx->boot_fb_size);
++		ctx->boot_fb_virt = NULL;
++	}
++
+ 	/* never leave the IDMA reading a buffer that may be freed */
+ 	decon8895_scanout(ctx, ctx->boot_fb, ctx->boot_src_size, 0,
+ 			  IDMA_SIZE(ctx->width, ctx->height), IDMA_FMT_ARGB8888);
+@@ -658,6 +666,16 @@ static int decon8895_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	/* only to clear it: the display works without */
++	ctx->boot_fb_size = (size_t)src * 4 * ctx->height;
++	ctx->boot_fb_virt = devm_memremap(dev, ctx->boot_fb, ctx->boot_fb_size,
++					  MEMREMAP_WC);
++	if (IS_ERR(ctx->boot_fb_virt)) {
++		dev_warn(dev, "can't map the bootloader framebuffer: %pe\n",
++			 ctx->boot_fb_virt);
++		ctx->boot_fb_virt = NULL;
++	}
++
+ 	for (i = 0; i < DECON_IRQS; i++) {
+ 		ctx->irqs[i] = platform_get_irq(pdev, i);
+ 		if (ctx->irqs[i] < 0)

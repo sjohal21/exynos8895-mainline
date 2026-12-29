@@ -1,0 +1,183 @@
+From 348d54dbb85d627436a33e9cfc1f78f3dc4463cf Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 28 Dec 2026 16:33:06 +0000
+Subject: [PATCH 196/196] arm64: dts: exynos8895: raise CPU OPP
+ clock-latency-ns for 4 ms schedutil rate limit
+
+With clock-latency-ns = <500000>, cpufreq_policy_transition_delay_us()
+sets schedutil's rate_limit_us to 750 us. On the Exynos8895 every CPU
+frequency change also queues bus-mif and bus-int ACPM round-trips, so
+750 us lets the big cluster transition 360-576 times/s (and bus-mif/int
+250-370 times/s), burning ~6 % total CPU and ~9-15k timer IRQs/s.
+
+Setting clock-latency-ns to 2666667 ns gives a 4 ms schedutil rate limit,
+cutting transitions ~3x and saving ~25-40 mA while improving Firefox and
+launcher scrolling smoothness (measured on Galaxy S8).
+
+Assisted-by: Gemini
+---
+ arch/arm64/boot/dts/exynos/exynos8895.dtsi | 44 +++++++++++-----------
+ 1 file changed, 22 insertions(+), 22 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895.dtsi b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+index 23423d5f9..fc55c80da 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos8895.dtsi
+@@ -206,79 +206,79 @@ cpucl0_opp_table: opp-table-0 {
+ 		opp-741000000 {
+ 			opp-hz = /bits/ 64 <741000000>;
+ 			opp-peak-kBps = <6736000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-858000000 {
+ 			opp-hz = /bits/ 64 <858000000>;
+ 			opp-peak-kBps = <6736000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-962000000 {
+ 			opp-hz = /bits/ 64 <962000000>;
+ 			opp-peak-kBps = <6736000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-1066000000 {
+ 			opp-hz = /bits/ 64 <1066000000>;
+ 			opp-peak-kBps = <8736000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-1170000000 {
+ 			opp-hz = /bits/ 64 <1170000000>;
+ 			opp-peak-kBps = <8736000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-1261000000 {
+ 			opp-hz = /bits/ 64 <1261000000>;
+ 			opp-peak-kBps = <10816000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-1469000000 {
+ 			opp-hz = /bits/ 64 <1469000000>;
+ 			opp-peak-kBps = <13520000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-1703000000 {
+ 			opp-hz = /bits/ 64 <1703000000>;
+ 			opp-peak-kBps = <16224000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-1807000000 {
+ 			opp-hz = /bits/ 64 <1807000000>;
+ 			opp-peak-kBps = <21632000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-1937000000 {
+ 			opp-hz = /bits/ 64 <1937000000>;
+ 			opp-peak-kBps = <21632000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-2002000000 {
+ 			opp-hz = /bits/ 64 <2002000000>;
+ 			opp-peak-kBps = <24640000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-2158000000 {
+ 			opp-hz = /bits/ 64 <2158000000>;
+ 			opp-peak-kBps = <24640000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-2314000000 {
+ 			opp-hz = /bits/ 64 <2314000000>;
+ 			opp-peak-kBps = <28704000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 	};
+ 
+@@ -290,55 +290,55 @@ cpucl1_opp_table: opp-table-1 {
+ 		opp-455000000 {
+ 			opp-hz = /bits/ 64 <455000000>;
+ 			opp-peak-kBps = <3328000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-598000000 {
+ 			opp-hz = /bits/ 64 <598000000>;
+ 			opp-peak-kBps = <6736000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-715000000 {
+ 			opp-hz = /bits/ 64 <715000000>;
+ 			opp-peak-kBps = <10816000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-832000000 {
+ 			opp-hz = /bits/ 64 <832000000>;
+ 			opp-peak-kBps = <10816000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-949000000 {
+ 			opp-hz = /bits/ 64 <949000000>;
+ 			opp-peak-kBps = <13520000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-1053000000 {
+ 			opp-hz = /bits/ 64 <1053000000>;
+ 			opp-peak-kBps = <13520000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-1248000000 {
+ 			opp-hz = /bits/ 64 <1248000000>;
+ 			opp-peak-kBps = <13520000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-1456000000 {
+ 			opp-hz = /bits/ 64 <1456000000>;
+ 			opp-peak-kBps = <13520000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 
+ 		opp-1690000000 {
+ 			opp-hz = /bits/ 64 <1690000000>;
+ 			opp-peak-kBps = <16224000>;
+-			clock-latency-ns = <500000>;
++			clock-latency-ns = <2666667>;
+ 		};
+ 	};
+ 
