@@ -1,0 +1,391 @@
+From 99625abcfe62a59aa32ffaf41d6e2dba21c3fe5f Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 28 Dec 2026 21:31:52 +0000
+Subject: [PATCH] misc: bcm4773: expose step counter and save hub calibration
+
+Add the BCM4773 SSP step counter (iio device ssp-steps with
+in_steps_en and in_steps_input) and sysfs binary attributes
+mag_calibration (13 bytes) and gyro_calibration (12 bytes) to
+persist and restore the sensor hub's calibration data across
+reboots and hub resets.
+
+Unlike polled sensors, the step counter stays enabled until
+explicitly disabled with in_steps_en=0, and persists its running
+count across hub resets and system sleep.
+
+Assisted-by: Gemini
+---
+ drivers/misc/bcm4773/bcm4773-ssp.c | 205 +++++++++++++++++++++++++++--
+ 1 file changed, 196 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/misc/bcm4773/bcm4773-ssp.c b/drivers/misc/bcm4773/bcm4773-ssp.c
+index a1a317909..1c8f8bbc7 100644
+--- a/drivers/misc/bcm4773/bcm4773-ssp.c
++++ b/drivers/misc/bcm4773/bcm4773-ssp.c
+@@ -11,11 +11,13 @@
+  *
+  * A sensor is switched on when its IIO device is read and switched off
+  * again after a few idle seconds, so pollers like iio-sensor-proxy work
+- * without keeping all the sensors running.
++ * without keeping all the sensors running. The step counter is different: it counts
++ * from in_steps_en = 1 until 0, whether or not anyone reads it.
+  *
+  * Based on Samsung's 4.4 drivers/sensorhub/brcm (ssp_*.c).
+  */
+ 
++#include <linux/cleanup.h>
+ #include <linux/completion.h>
+ #include <linux/delay.h>
+ #include <linux/iio/iio.h>
+@@ -49,6 +51,8 @@
+ #define AP_STATUS_SUSPEND	0xd4
+ #define AP_GLASS_TYPE		0xec
+ #define AP_WHOAMI		0x0f
++#define AP_MAG_CAL		0x46
++#define AP_GYRO_CAL		0xcd
+ #define AP_FIRMWARE_REV		0xf0
+ #define AP_SENSOR_FORMATION	0xf1
+ #define AP_PROX_THRESHOLD	0xf2
+@@ -61,6 +65,7 @@
+ #define MSG2AP_META_DATA	0x05
+ #define MSG2AP_TIME_SYNC	0x06
+ #define MSG2AP_GYRO_CAL		0x08
++#define MSG2AP_MAG_CAL		0x09
+ #define MSG2AP_SENSOR_INIT_DONE	0x0a
+ #define MSG2AP_SCONTEXT_DATA	0x0c
+ #define MSG2AP_BYPASS_DATA	0x37
+@@ -70,6 +75,11 @@
+ #define SSP_HDR_LEN		9
+ #define SSP_TIMEOUT_MS		1000
+ #define SSP_IDLE_MS		5000
++/* how often to check the hub while only the step counter runs */
++#define SSP_STEPS_CHECK_MS	60000
++/* the hub's own calibration, opaque to us: AK09916C parameters, 3 x s32 */
++#define SSP_MAG_CAL_LEN		13
++#define SSP_GYRO_CAL_LEN	12
+ #define SSP_MAX_DATA		2048
+ /* unanswered instructions in a row before asking for a hub reset */
+ #define SSP_MAX_TIMEOUTS	3
+@@ -159,6 +169,7 @@ struct ssp_sensor {
+ 	unsigned long last_read;	/* jiffies */
+ 	u32 delay_ms;
+ 	s32 val[6];
++	u64 total;			/* steps since probe */
+ 	struct completion data_done;
+ 	struct iio_dev *indio_dev;
+ };
+@@ -192,7 +203,12 @@ struct bcm4773_ssp {
+ 	u8 mag_matrix[27];
+ 	bool have_mag_matrix;
+ 
+-	struct ssp_sensor *sensors[6];
++	spinlock_t cal_lock;		/* protects the calibration */
++	u8 mag_cal[SSP_MAG_CAL_LEN];
++	u8 gyro_cal[SSP_GYRO_CAL_LEN];
++	bool have_mag_cal, have_gyro_cal;
++
++	struct ssp_sensor *sensors[7];
+ 	int nsensors;
+ };
+ 
+@@ -405,6 +421,10 @@ static void ssp_sensor_data(struct bcm4773_ssp *ssp, int type, const u8 *d)
+ 		s->val[0] = d[0];				/* state */
+ 		s->val[1] = get_unaligned_le16(d + 1);		/* adc */
+ 		break;
++	case SSP_STEP_COUNTER:
++		/* the steps since the last report */
++		WRITE_ONCE(s->total, s->total + get_unaligned_le32(d));
++		break;
+ 	}
+ 	s->have_data = true;
+ 	complete(&s->data_done);
+@@ -457,7 +477,22 @@ static void ssp_parse_frame(struct bcm4773_ssp *ssp, const u8 *d, size_t len)
+ 		case MSG2AP_TIME_SYNC:
+ 			break;
+ 		case MSG2AP_GYRO_CAL:
+-			i += 12;
++			if (i + SSP_GYRO_CAL_LEN > len)
++				goto bad;
++			spin_lock_bh(&ssp->cal_lock);
++			memcpy(ssp->gyro_cal, d + i, SSP_GYRO_CAL_LEN);
++			ssp->have_gyro_cal = true;
++			spin_unlock_bh(&ssp->cal_lock);
++			i += SSP_GYRO_CAL_LEN;
++			break;
++		case MSG2AP_MAG_CAL:
++			if (i + SSP_MAG_CAL_LEN > len)
++				goto bad;
++			spin_lock_bh(&ssp->cal_lock);
++			memcpy(ssp->mag_cal, d + i, SSP_MAG_CAL_LEN);
++			ssp->have_mag_cal = true;
++			spin_unlock_bh(&ssp->cal_lock);
++			i += SSP_MAG_CAL_LEN;
+ 			break;
+ 		case MSG2AP_SCONTEXT_DATA:
+ 			i += 72;
+@@ -572,6 +607,25 @@ void bcm4773_ssp_on_packet(struct bcm4773_ssp *ssp, const u8 *buf, size_t len)
+  * hub setup, after every patch download
+  */
+ 
++/* give the hub back the calibration it found earlier; ssp->lock held */
++static void ssp_send_calibration(struct bcm4773_ssp *ssp)
++{
++	u8 mag[SSP_MAG_CAL_LEN], gyro[SSP_GYRO_CAL_LEN];
++	bool have_mag, have_gyro;
++
++	spin_lock_bh(&ssp->cal_lock);
++	memcpy(mag, ssp->mag_cal, sizeof(mag));
++	memcpy(gyro, ssp->gyro_cal, sizeof(gyro));
++	have_mag = ssp->have_mag_cal;
++	have_gyro = ssp->have_gyro_cal;
++	spin_unlock_bh(&ssp->cal_lock);
++
++	if (have_mag)
++		ssp_write(ssp, AP_MAG_CAL, mag, sizeof(mag));
++	if (have_gyro)
++		ssp_write(ssp, AP_GYRO_CAL, gyro, sizeof(gyro));
++}
++
+ static void ssp_init_work(struct work_struct *work)
+ {
+ 	struct bcm4773_ssp *ssp = container_of(work, struct bcm4773_ssp,
+@@ -615,6 +669,7 @@ static void ssp_init_work(struct work_struct *work)
+ 	if (ssp->have_mag_matrix)
+ 		ssp_write(ssp, AP_MAG_STATIC_MATRIX, ssp->mag_matrix,
+ 			  sizeof(ssp->mag_matrix));
++	ssp_send_calibration(ssp);
+ 
+ 	ssp_read(ssp, AP_FIRMWARE_REV, &rev, sizeof(rev));
+ 	ssp->fw_rev = le32_to_cpu(rev);
+@@ -650,7 +705,7 @@ static void ssp_idle_work(struct work_struct *work)
+ {
+ 	struct bcm4773_ssp *ssp = container_of(to_delayed_work(work),
+ 					       struct bcm4773_ssp, idle_work);
+-	bool active = false;
++	bool active = false, steps = false;
+ 	u8 id;
+ 	int i;
+ 
+@@ -660,6 +715,10 @@ static void ssp_idle_work(struct work_struct *work)
+ 
+ 		if (!s->enabled)
+ 			continue;
++		if (s->type == SSP_STEP_COUNTER) {
++			steps = true;
++			continue;
++		}
+ 		if (time_after(jiffies, s->last_read +
+ 			       msecs_to_jiffies(SSP_IDLE_MS))) {
+ 			if (ssp->initialized)
+@@ -675,13 +734,14 @@ static void ssp_idle_work(struct work_struct *work)
+ 	 * may be silent for long: ask the hub for its id now and then, so
+ 	 * that one that stopped answering is noticed (ssp_xfer()).
+ 	 */
+-	if (active && ssp->initialized)
++	if ((active || steps) && ssp->initialized)
+ 		ssp_read(ssp, AP_WHOAMI, &id, 1);
+ 	mutex_unlock(&ssp->lock);
+ 
+-	if (active)
++	if (active || steps)
+ 		queue_delayed_work(system_freezable_wq, &ssp->idle_work,
+-				   msecs_to_jiffies(SSP_IDLE_MS));
++				   msecs_to_jiffies(active ? SSP_IDLE_MS :
++						    SSP_STEPS_CHECK_MS));
+ }
+ 
+ void bcm4773_ssp_suspend(struct bcm4773_ssp *ssp)
+@@ -730,8 +790,9 @@ static int ssp_sensor_get(struct ssp_sensor *s)
+ 		ret = ssp_sensor_add(s);
+ 		if (!ret)
+ 			s->enabled = true;
+-		queue_delayed_work(system_freezable_wq, &ssp->idle_work,
+-				   msecs_to_jiffies(SSP_IDLE_MS));
++		/* may be pending at the step counter's slower rate */
++		mod_delayed_work(system_freezable_wq, &ssp->idle_work,
++				 msecs_to_jiffies(SSP_IDLE_MS));
+ 	}
+ 	mutex_unlock(&ssp->lock);
+ 	if (ret)
+@@ -746,13 +807,53 @@ static int ssp_sensor_get(struct ssp_sensor *s)
+ 	return 0;
+ }
+ 
++static int ssp_steps_enable(struct ssp_sensor *s, bool on)
++{
++	struct bcm4773_ssp *ssp = s->ssp;
++	int ret = 0;
++
++	guard(mutex)(&ssp->lock);
++	if (s->enabled == on)
++		return 0;
++	if (!ssp->initialized)
++		return -EAGAIN;
++	if (!(ssp->sensor_state & BIT_ULL(s->type)))
++		return -ENODEV;
++
++	ret = on ? ssp_sensor_add(s) : ssp_sensor_remove(s);
++	if (ret)
++		return ret;
++	s->enabled = on;
++	if (on)
++		queue_delayed_work(system_freezable_wq, &ssp->idle_work,
++				   msecs_to_jiffies(SSP_STEPS_CHECK_MS));
++
++	return 0;
++}
++
+ static int ssp_read_raw(struct iio_dev *indio_dev,
+ 			struct iio_chan_spec const *chan,
+ 			int *val, int *val2, long mask)
+ {
+ 	struct ssp_sensor *s = iio_priv(indio_dev);
++	u64 total;
+ 	int ret;
+ 
++	if (chan->type == IIO_STEPS) {
++		switch (mask) {
++		case IIO_CHAN_INFO_PROCESSED:
++			total = READ_ONCE(s->total);
++			*val = lower_32_bits(total);
++			*val2 = upper_32_bits(total);
++			return IIO_VAL_INT_64;
++		case IIO_CHAN_INFO_ENABLE:
++			*val = s->enabled;
++			return IIO_VAL_INT;
++		default:
++			return -EINVAL;
++		}
++	}
++
+ 	switch (mask) {
+ 	case IIO_CHAN_INFO_RAW:
+ 	case IIO_CHAN_INFO_PROCESSED:
+@@ -805,6 +906,8 @@ static int ssp_write_raw(struct iio_dev *indio_dev,
+ 	struct bcm4773_ssp *ssp = s->ssp;
+ 	int ret = 0;
+ 
++	if (chan->type == IIO_STEPS && mask == IIO_CHAN_INFO_ENABLE)
++		return val == 0 || val == 1 ? ssp_steps_enable(s, val) : -EINVAL;
+ 	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
+ 		return -EINVAL;
+ 	if (val < 1 || val > 200)
+@@ -955,6 +1058,15 @@ static const struct iio_chan_spec ssp_prox_channels[] = {
+ 	},
+ };
+ 
++/* the hub counts by itself and reports now and then, also after a sleep */
++static const struct iio_chan_spec ssp_steps_channels[] = {
++	{
++		.type = IIO_STEPS,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED) |
++				      BIT(IIO_CHAN_INFO_ENABLE),
++	},
++};
++
+ struct ssp_sensor_desc {
+ 	int type;
+ 	const char *name;
+@@ -976,6 +1088,9 @@ static const struct ssp_sensor_desc ssp_sensor_descs[] = {
+ 	  ARRAY_SIZE(ssp_light_channels), 200 },
+ 	{ SSP_PROX, "ssp-proximity", ssp_prox_channels,
+ 	  ARRAY_SIZE(ssp_prox_channels), 200 },
++	/* on-change: no period, as the vendor's sensor HAL */
++	{ SSP_STEP_COUNTER, "ssp-steps", ssp_steps_channels,
++	  ARRAY_SIZE(ssp_steps_channels), 0 },
+ };
+ 
+ /* ----------------------------------------------------------------------
+@@ -1000,6 +1115,76 @@ static ssize_t hub_sensors_show(struct device *dev,
+ }
+ static DEVICE_ATTR_RO(hub_sensors);
+ 
++/*
++ * The hub calibrates the magnetometer and the gyroscope by itself and hands
++ * the result over, for the AP to keep. It is given back after a hub reset;
++ * over a reboot user space keeps it: read these files, write them back.
++ */
++static ssize_t ssp_cal_read(struct kobject *kobj, bool gyro, char *buf,
++			    loff_t off, size_t count)
++{
++	struct bcm4773_ssp *ssp;
++	struct bcm4773 *bcm = dev_get_drvdata(kobj_to_dev(kobj));
++	u8 cal[SSP_MAG_CAL_LEN];
++	size_t len = gyro ? SSP_GYRO_CAL_LEN : SSP_MAG_CAL_LEN;
++
++	ssp = bcm->ssp;
++	scoped_guard(spinlock_bh, &ssp->cal_lock) {
++		if (!(gyro ? ssp->have_gyro_cal : ssp->have_mag_cal))
++			return -ENODATA;
++		memcpy(cal, gyro ? ssp->gyro_cal : ssp->mag_cal, len);
++	}
++	return memory_read_from_buffer(buf, count, &off, cal, len);
++}
++
++static ssize_t ssp_cal_write(struct kobject *kobj, bool gyro, const char *buf,
++			     loff_t off, size_t count)
++{
++	struct bcm4773 *bcm = dev_get_drvdata(kobj_to_dev(kobj));
++	struct bcm4773_ssp *ssp = bcm->ssp;
++	size_t len = gyro ? SSP_GYRO_CAL_LEN : SSP_MAG_CAL_LEN;
++
++	if (off || count != len)
++		return -EINVAL;
++
++	guard(mutex)(&ssp->lock);
++	scoped_guard(spinlock_bh, &ssp->cal_lock) {
++		memcpy(gyro ? ssp->gyro_cal : ssp->mag_cal, buf, len);
++		if (gyro)
++			ssp->have_gyro_cal = true;
++		else
++			ssp->have_mag_cal = true;
++	}
++	if (ssp->initialized)
++		ssp_send_calibration(ssp);
++
++	return count;
++}
++
++#define SSP_CAL_ATTR(_name, _gyro, _len)				\
++static ssize_t _name##_read(struct file *f, struct kobject *kobj,	\
++			    const struct bin_attribute *attr, char *buf,	\
++			    loff_t off, size_t count)			\
++{									\
++	return ssp_cal_read(kobj, _gyro, buf, off, count);		\
++}									\
++static ssize_t _name##_write(struct file *f, struct kobject *kobj,	\
++			     const struct bin_attribute *attr, char *buf,	\
++			     loff_t off, size_t count)			\
++{									\
++	return ssp_cal_write(kobj, _gyro, buf, off, count);		\
++}									\
++static const BIN_ATTR_ADMIN_RW(_name, _len)
++
++SSP_CAL_ATTR(mag_calibration, false, SSP_MAG_CAL_LEN);
++SSP_CAL_ATTR(gyro_calibration, true, SSP_GYRO_CAL_LEN);
++
++static const struct bin_attribute *const ssp_bin_attrs[] = {
++	&bin_attr_mag_calibration,
++	&bin_attr_gyro_calibration,
++	NULL
++};
++
+ static struct attribute *ssp_attrs[] = {
+ 	&dev_attr_hub_firmware.attr,
+ 	&dev_attr_hub_sensors.attr,
+@@ -1008,6 +1193,7 @@ static struct attribute *ssp_attrs[] = {
+ 
+ static const struct attribute_group ssp_group = {
+ 	.attrs = ssp_attrs,
++	.bin_attrs = ssp_bin_attrs,
+ };
+ 
+ int bcm4773_ssp_init(struct bcm4773 *bcm)
+@@ -1024,6 +1210,7 @@ int bcm4773_ssp_init(struct bcm4773 *bcm)
+ 	ssp->dev = dev;
+ 	mutex_init(&ssp->lock);
+ 	spin_lock_init(&ssp->msg_lock);
++	spin_lock_init(&ssp->cal_lock);
+ 	ssp->required = 4;
+ 	INIT_WORK(&ssp->init_work, ssp_init_work);
+ 	INIT_DELAYED_WORK(&ssp->idle_work, ssp_idle_work);
