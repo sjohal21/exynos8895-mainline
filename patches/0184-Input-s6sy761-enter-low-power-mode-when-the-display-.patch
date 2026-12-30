@@ -1,0 +1,287 @@
+From fec21bc8deec301dfb35324164cf41cb44c65884 Mon Sep 17 00:00:00 2001
+From: Saihaj Johal <personal@sjohal.net>
+Date: Mon, 28 Dec 2026 21:33:23 +0000
+Subject: [PATCH] Input: s6sy761 - enter low-power mode when the display turns
+ off
+
+Without display HSYNC the S6SY761 touchscreen's internal watchdog
+restarts the controller ~1.8 s after the screen blanks. Expose a
+drm_panel from exynos8895_drm_decon, link touchscreen@48 to it on
+dreamlte, and register a drm_panel_follower in s6sy761 to switch the
+controller into low-power mode (0xE4 = 1) before the display turns off
+and back to normal mode (0xE4 = 0) when the display turns back on.
+
+Assisted-by: Gemini
+---
+ .../boot/dts/exynos/exynos8895-dreamlte.dts   |   1 +
+ drivers/gpu/drm/exynos/exynos8895_drm_decon.c |  49 ++++++++
+ drivers/input/touchscreen/s6sy761.c           | 110 +++++++++++++++++-
+ 3 files changed, 159 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+index 926f9d813..f73066b17 100644
+--- a/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos8895-dreamlte.dts
+@@ -56,6 +56,7 @@ touchscreen@48 {
+ 
+ 		avdd-supply = <&tsp_avdd>;
+ 		vdd-supply = <&tsp_io>;
++		panel = <&decon>;
+ 	};
+ 
+ 	touchscreen@49 {
+diff --git a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+index 8a91c8d3a..5923fda36 100644
+--- a/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos8895_drm_decon.c
+@@ -36,6 +36,7 @@
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_simple_kms_helper.h>
+ #include <drm/drm_vblank.h>
+@@ -103,9 +104,27 @@
+  */
+ #define DECON_PEAK_BW		kBps_to_icc(421000 * 16)
+ 
++struct decon8895_panel {
++	struct drm_panel base;
++};
++
++static const struct drm_panel_funcs decon8895_panel_funcs = {};
++
++static void decon8895_panel_remove_action(void *data)
++{
++	struct drm_panel *panel = data;
++
++	if (panel->enabled)
++		drm_panel_disable(panel);
++	if (panel->prepared)
++		drm_panel_unprepare(panel);
++	drm_panel_remove(panel);
++}
++
+ struct decon8895_context {
+ 	struct device *dev;
+ 	struct drm_device *drm;
++	struct decon8895_panel *panel;
+ 	void *dma_priv;
+ 	void __iomem *regs;
+ 	void __iomem *idma;
+@@ -269,6 +288,7 @@ static int decon8895_panel_settings(struct decon8895_context *ctx)
+ static void decon8895_panel_on(struct decon8895_context *ctx)
+ {
+ 	int ret = 0;
++	bool turned_on = false;
+ 
+ 	mutex_lock(&ctx->panel_lock);
+ 	if (ctx->panel_on) {
+@@ -292,14 +312,30 @@ static void decon8895_panel_on(struct decon8895_context *ctx)
+ 	if (ret)
+ 		dev_err(ctx->dev, "failed to turn the panel on: %d\n", ret);
+ 	ctx->panel_on = true;
++	turned_on = true;
+ out:
+ 	mutex_unlock(&ctx->panel_lock);
++
++	if (turned_on && ctx->panel) {
++		if (!ctx->panel->base.prepared)
++			drm_panel_prepare(&ctx->panel->base);
++		if (!ctx->panel->base.enabled)
++			drm_panel_enable(&ctx->panel->base);
++	}
+ }
+ 
+ static void decon8895_panel_off(struct decon8895_context *ctx)
+ {
+ 	int ret = 0;
+ 
++	/* notify panel followers (touchscreen LPM) before display HSYNC stops */
++	if (ctx->panel) {
++		if (ctx->panel->base.enabled)
++			drm_panel_disable(&ctx->panel->base);
++		if (ctx->panel->base.prepared)
++			drm_panel_unprepare(&ctx->panel->base);
++	}
++
+ 	mutex_lock(&ctx->panel_lock);
+ 	if (!ctx->panel_on)
+ 		goto out;
+@@ -642,6 +678,19 @@ static int decon8895_probe(struct platform_device *pdev)
+ 		return ret;
+ 	ctx->panel_on = true;
+ 
++	/* expose a drm_panel so touchscreen followers track screen on/off */
++	ctx->panel = devm_drm_panel_alloc(dev, struct decon8895_panel, base,
++					  &decon8895_panel_funcs,
++					  DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(ctx->panel))
++		return PTR_ERR(ctx->panel);
++	drm_panel_add(&ctx->panel->base);
++	ret = devm_add_action_or_reset(dev, decon8895_panel_remove_action,
++				       &ctx->panel->base);
++	if (ret)
++		return ret;
++	drm_panel_prepare(&ctx->panel->base);
++	drm_panel_enable(&ctx->panel->base);
+ 	ctx->bl = devm_backlight_device_register(dev, "panel", dev, ctx,
+ 						 &decon8895_bl_ops, &props);
+ 	if (IS_ERR(ctx->bl))
+diff --git a/drivers/input/touchscreen/s6sy761.c b/drivers/input/touchscreen/s6sy761.c
+index 48e0358f1..d35c3d5f7 100644
+--- a/drivers/input/touchscreen/s6sy761.c
++++ b/drivers/input/touchscreen/s6sy761.c
+@@ -14,6 +14,7 @@
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
++#include <drm/drm_panel.h>
+ 
+ /* commands */
+ #define S6SY761_SENSE_ON		0x10
+@@ -121,6 +122,8 @@ struct s6sy761_data {
+ 
+ 	u16 devid;
+ 	u8 tx_channel;
++	bool in_lpm;
++	struct drm_panel_follower panel_follower;
+ };
+ 
+ /*
+@@ -614,6 +617,92 @@ static void s6sy761_power_off(void *data)
+ 	s6sy761_supplies(data, false);
+ }
+ 
++/*
++ * Put the controller in low-power mode while the display is off (vendor
++ * sec_ts_set_lowpowermode): without display HSYNC the controller's own
++ * watchdog otherwise restarts it ~1.8 s after screen off.
++ */
++static int s6sy761_write_power_mode(struct s6sy761_data *sdata, u8 mode)
++{
++	int ret, tries;
++
++	for (tries = 0; tries < 5; tries++) {
++		ret = i2c_smbus_write_byte_data(sdata->client,
++						S6SY761_APPLICATION_MODE, mode);
++		if (ret < 0)
++			return ret;
++
++		msleep(50);
++
++		ret = i2c_smbus_read_byte_data(sdata->client,
++					       S6SY761_APPLICATION_MODE);
++		if (ret < 0)
++			return ret;
++		if (ret == mode)
++			return 0;
++	}
++
++	dev_warn(&sdata->client->dev,
++		 "power mode %u did not stick (read %d)\n", mode, ret);
++	return -EIO;
++}
++
++static int s6sy761_panel_disabling(struct drm_panel_follower *follower)
++{
++	struct s6sy761_data *sdata = container_of(follower, struct s6sy761_data,
++						  panel_follower);
++	int ret;
++
++	if (sdata->in_lpm || !sdata->powered)
++		return 0;
++
++	if (!sdata->irq_off) {
++		disable_irq(sdata->client->irq);
++		sdata->irq_off = true;
++	}
++	ret = s6sy761_write_power_mode(sdata, S6SY761_APP_LOW_POWER);
++	if (ret) {
++		enable_irq(sdata->client->irq);
++		sdata->irq_off = false;
++		return ret;
++	}
++	s6sy761_command(sdata, S6SY761_CLEAR_EVENT_STACK);
++	s6sy761_release_all(sdata);
++	sdata->in_lpm = true;
++
++	return 0;
++}
++
++static int s6sy761_panel_enabled(struct drm_panel_follower *follower)
++{
++	struct s6sy761_data *sdata = container_of(follower, struct s6sy761_data,
++						  panel_follower);
++	int ret;
++
++	if (!sdata->in_lpm || !sdata->powered)
++		return 0;
++
++	ret = s6sy761_write_power_mode(sdata, S6SY761_APP_NORMAL);
++	if (ret)
++		return ret;
++	sdata->in_lpm = false;
++	if (sdata->irq_off) {
++		enable_irq(sdata->client->irq);
++		sdata->irq_off = false;
++	}
++
++	guard(mutex)(&sdata->input->mutex);
++	if (input_device_enabled(sdata->input))
++		s6sy761_command(sdata, S6SY761_SENSE_ON);
++
++	return 0;
++}
++
++static const struct drm_panel_follower_funcs s6sy761_panel_follower_funcs = {
++	.panel_enabled = s6sy761_panel_enabled,
++	.panel_disabling = s6sy761_panel_disabling,
++};
++
+ static int s6sy761_probe(struct i2c_client *client)
+ {
+ 	struct s6sy761_data *sdata;
+@@ -691,6 +780,14 @@ static int s6sy761_probe(struct i2c_client *client)
+ 	if (err)
+ 		return err;
+ 
++	if (drm_is_panel_follower(&client->dev)) {
++		sdata->panel_follower.funcs = &s6sy761_panel_follower_funcs;
++		err = devm_drm_panel_add_follower(&client->dev,
++						  &sdata->panel_follower);
++		if (err)
++			return err;
++	}
++
+ 	pm_runtime_enable(&client->dev);
+ 
+ 	return 0;
+@@ -721,7 +818,7 @@ static int s6sy761_suspend(struct device *dev)
+ {
+ 	struct s6sy761_data *sdata = dev_get_drvdata(dev);
+ 
+-	/* still off if the last resume failed */
++	/* still off if the last resume failed or panel is already in LPM */
+ 	if (!sdata->irq_off) {
+ 		disable_irq(sdata->client->irq);
+ 		sdata->irq_off = true;
+@@ -744,6 +841,17 @@ static int s6sy761_resume(struct device *dev)
+ 		return err;
+ 	}
+ 
++	if (sdata->in_lpm) {
++		/* panel is still off (e.g. silent wake): stay in LPM with IRQ masked */
++		err = s6sy761_write_power_mode(sdata, S6SY761_APP_LOW_POWER);
++		if (err) {
++			s6sy761_supplies(sdata, false);
++			return err;
++		}
++		s6sy761_command(sdata, S6SY761_CLEAR_EVENT_STACK);
++		return 0;
++	}
++
+ 	enable_irq(sdata->client->irq);
+ 	sdata->irq_off = false;
+ 
